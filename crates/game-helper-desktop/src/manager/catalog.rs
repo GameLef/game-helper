@@ -1,4 +1,5 @@
 //! 全局变量、路线变量以及共享动作组的定义编辑器。
+use super::interaction::{MoveTarget, operation_destination, operation_handle_icon};
 use super::*;
 use crate::workspace_theme::*;
 use game_helper_core::route::{ActionGroup, RouteReference, Variable, VariableKind, new_id};
@@ -7,7 +8,8 @@ use gpui_kit::component::{
     tooltip::Tooltip,
 };
 use gpui_kit::{
-    Div, FontWeight, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
+    AnyWindowHandle, Div, DragMoveEvent, FontWeight, InteractiveElement, ParentElement, Pixels,
+    Point as UiPoint, StatefulInteractiveElement, Styled, WeakEntity, div, px,
 };
 use serde_json::{Value, json};
 
@@ -17,6 +19,32 @@ pub(super) enum Section {
     Route,
     Groups,
     Parameters(String),
+}
+
+impl Section {
+    pub(super) fn item_name(&self) -> &'static str {
+        match self {
+            Self::Groups => "动作组",
+            Self::Global => "全局变量",
+            Self::Route => "路线变量",
+            Self::Parameters(_) => "组参数",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CatalogDragPayload {
+    pub(super) section: Section,
+    id: String,
+    epoch: u64,
+    route: Option<PathBuf>,
+}
+
+pub(super) struct CatalogDragState {
+    payload: CatalogDragPayload,
+    gap: Option<usize>,
+    position: UiPoint<Pixels>,
+    pub(super) window: AnyWindowHandle,
 }
 
 #[derive(Clone)]
@@ -29,6 +57,7 @@ pub(super) enum CatalogAction {
     Toggle(String),
     Copy(String),
     Steps(String),
+    Move(CatalogDragPayload, usize),
     Delete {
         section: Section,
         id: String,
@@ -46,6 +75,7 @@ pub(super) struct Catalog {
     kind: VariableKind,
     list_scroll: ScrollHandle,
     parameter_scroll: ScrollHandle,
+    sort_focus: BTreeMap<String, FocusHandle>,
     form_scroll: ScrollHandle,
     back_focus: FocusHandle,
     add_focus: FocusHandle,
@@ -115,6 +145,7 @@ impl Catalog {
             choice: None,
             list_scroll: ScrollHandle::new(),
             parameter_scroll: ScrollHandle::new(),
+            sort_focus: BTreeMap::new(),
             form_scroll: ScrollHandle::new(),
             back_focus: cx.focus_handle(),
             add_focus: cx.focus_handle(),
@@ -259,6 +290,281 @@ impl Manager {
             .context("变量或组参数已不存在")
     }
 
+    pub(super) fn sync_catalog_sort_focus(&mut self, cx: &mut Context<Self>) {
+        let Some(section) = self
+            .catalog
+            .section
+            .as_ref()
+            .filter(|_| !self.catalog.editing)
+        else {
+            self.catalog.sort_focus.clear();
+            return;
+        };
+        let mut focus = std::mem::take(&mut self.catalog.sort_focus);
+        let ids: Vec<_> = if *section == Section::Groups {
+            self.library
+                .value
+                .groups
+                .iter()
+                .map(|group| &group.id)
+                .collect()
+        } else {
+            self.catalog_variables(section)
+                .unwrap_or_default()
+                .iter()
+                .map(|var| &var.id)
+                .collect()
+        };
+        self.catalog.sort_focus = ids
+            .into_iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    focus.remove(id).unwrap_or_else(|| cx.focus_handle()),
+                )
+            })
+            .collect();
+    }
+
+    fn catalog_sort_available(&self) -> bool {
+        self.operation_interaction_available()
+            && self.capture.is_none()
+            && !self.catalog.editing
+            && !self.definition_steps_open()
+    }
+
+    pub(super) fn catalog_sort_indices(
+        &self,
+        payload: &CatalogDragPayload,
+    ) -> Option<(usize, usize)> {
+        if !self.catalog_sort_available()
+            || self.catalog.section.as_ref() != Some(&payload.section)
+            || self.drag_epoch != payload.epoch
+        {
+            return None;
+        }
+        if payload.section == Section::Route
+            && !self.document.as_ref().is_some_and(|doc| {
+                doc.mode() == EditMode::Form && payload.route.as_ref() == Some(&doc.path)
+            })
+        {
+            return None;
+        }
+        let (from, count) = if payload.section == Section::Groups {
+            let items = &self.library.value.groups;
+            (
+                items.iter().position(|item| item.id == payload.id),
+                items.len(),
+            )
+        } else {
+            let items = self.catalog_variables(&payload.section).ok()?;
+            (
+                items.iter().position(|item| item.id == payload.id),
+                items.len(),
+            )
+        };
+        (count > 1).then_some((from?, count))
+    }
+
+    fn catalog_scroll(&self, section: &Section) -> &ScrollHandle {
+        if matches!(section, Section::Parameters(_)) {
+            &self.catalog.parameter_scroll
+        } else {
+            &self.catalog.list_scroll
+        }
+    }
+
+    pub(super) fn catalog_sort_focus_handle(
+        &self,
+        payload: &CatalogDragPayload,
+    ) -> Option<&FocusHandle> {
+        self.catalog.sort_focus.get(&payload.id)
+    }
+
+    pub(super) fn focus_catalog_sort(
+        &self,
+        payload: &CatalogDragPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((index, _)) = self.catalog_sort_indices(payload) {
+            self.catalog_scroll(&payload.section)
+                .scroll_to_item(index + 1);
+            if let Some(focus) = self.catalog.sort_focus.get(&payload.id) {
+                focus.focus(window, cx);
+            }
+        }
+    }
+
+    fn catalog_gap_at(
+        &self,
+        payload: &CatalogDragPayload,
+        position: UiPoint<Pixels>,
+    ) -> Option<usize> {
+        let (_, count) = self.catalog_sort_indices(payload)?;
+        let scroll = self.catalog_scroll(&payload.section);
+        if !scroll.bounds().contains(&position) {
+            return None;
+        }
+        let offset = scroll.offset().y;
+        for index in 0..count {
+            // The count line is the first child. Row bounds exclude the scroll offset.
+            let bounds = scroll.bounds_for_item(index + 1)?;
+            if position.y < bounds.top() + offset + bounds.size.height / 2.0 {
+                return Some(index);
+            }
+        }
+        Some(count)
+    }
+
+    fn begin_catalog_drag(
+        &mut self,
+        payload: CatalogDragPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.catalog_sort_indices(&payload).is_none() {
+            return;
+        }
+        self.cancel_list_drag(cx);
+        if let Some(focus) = self.catalog.sort_focus.get(&payload.id) {
+            focus.focus(window, cx);
+        }
+        let position = window.mouse_position();
+        self.catalog_drag = Some(CatalogDragState {
+            gap: self.catalog_gap_at(&payload, position),
+            payload,
+            position,
+            window: window.window_handle(),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn move_catalog_drag(
+        &mut self,
+        event: &DragMoveEvent<CatalogDragPayload>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(payload) = event.dragged_item().downcast_ref::<CatalogDragPayload>() else {
+            return;
+        };
+        if event.event.pressed_button != Some(gpui_kit::MouseButton::Left)
+            || !window.is_window_active()
+            || self.catalog_sort_indices(payload).is_none()
+        {
+            self.cancel_list_drag(cx);
+            cx.stop_active_drag(window);
+            return;
+        }
+        let position = event.event.position;
+        let gap = self.catalog_gap_at(payload, position);
+        let Some(drag) = self
+            .catalog_drag
+            .as_mut()
+            .filter(|drag| drag.payload == *payload)
+        else {
+            return;
+        };
+        drag.position = position;
+        drag.gap = gap;
+        let viewport = self.catalog_scroll(&payload.section).bounds();
+        let delta = if position.x >= viewport.left() && position.x <= viewport.right() {
+            gpui_kit::base::AutoScroll::compute_delta(position.y, viewport)
+        } else {
+            None
+        };
+        self.drag_scroll.set(delta, cx, |delta, view, cx| {
+            let Some(drag) = view.catalog_drag.as_ref().filter(|drag| {
+                cx.has_active_drag() && view.catalog_sort_indices(&drag.payload).is_some()
+            }) else {
+                view.cancel_list_drag(cx);
+                return;
+            };
+            let scroll = view.catalog_scroll(&drag.payload.section);
+            let mut offset = scroll.offset();
+            offset.y = (offset.y - delta).max(-scroll.max_offset().y).min(px(0.));
+            scroll.set_offset(offset);
+            let gap = view.catalog_gap_at(&drag.payload, drag.position);
+            view.catalog_drag.as_mut().unwrap().gap = gap;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn finish_catalog_drag(
+        &mut self,
+        payload: &CatalogDragPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag_scroll.stop();
+        let Some(drag) = self.catalog_drag.take() else {
+            return;
+        };
+        if drag.payload == *payload
+            && window.is_window_active()
+            && let Some((from, count)) = self.catalog_sort_indices(payload)
+            && let Some(gap) = self.catalog_gap_at(payload, window.mouse_position())
+            && let Some(to) = operation_destination(from, gap, count)
+            && from != to
+        {
+            self.action(
+                Action::Catalog(CatalogAction::Move(payload.clone(), to)),
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn move_catalog_item(
+        &mut self,
+        payload: CatalogDragPayload,
+        to: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let (from, count) = self
+            .catalog_sort_indices(&payload)
+            .context("列表位置已变化，请重试")?;
+        ensure!(to < count, "目标位置已变化，请重试");
+        if from == to {
+            self.focus_catalog_sort(&payload, window, cx);
+            return Ok(());
+        }
+        if payload.section == Section::Route {
+            self.document
+                .as_mut()
+                .context("请选择路线")?
+                .edit(|route| {
+                    move_catalog_row(&mut route.variables, from, to);
+                })?;
+            self.status = "路线变量顺序已更新，保存路线后生效".into();
+            self.focus_catalog_sort(&payload, window, cx);
+            return Ok(());
+        }
+        let mut next = self.library.value.clone();
+        match &payload.section {
+            Section::Groups => move_catalog_row(&mut next.groups, from, to),
+            Section::Global => move_catalog_row(&mut next.variables, from, to),
+            Section::Parameters(id) => {
+                let group = next
+                    .groups
+                    .iter_mut()
+                    .find(|g| &g.id == id)
+                    .context("动作组已不存在")?;
+                move_catalog_row(&mut group.parameters, from, to);
+            }
+            Section::Route => unreachable!(),
+        }
+        self.publish_library(next, window, cx, move |view, window, cx| {
+            view.status = format!("{}顺序已保存", payload.section.item_name()).into();
+            view.focus_catalog_sort(&payload, window, cx);
+            Ok(())
+        })
+    }
+
     fn delete_catalog_item(
         &mut self,
         section: Section,
@@ -381,8 +687,13 @@ impl Manager {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        if self.catalog_drag.is_some() || matches!(&self.move_target, Some(MoveTarget::Catalog(_)))
+        {
+            self.cancel_list_drag(cx);
+        }
         let section = self.catalog.section.clone().unwrap_or(Section::Global);
         match action {
+            CatalogAction::Move(payload, to) => return self.move_catalog_item(payload, to, w, cx),
             CatalogAction::Open(to) => {
                 self.flush(cx)?;
                 if !self.catalog_open() {
@@ -708,6 +1019,7 @@ impl Manager {
             );
         let root = div()
             .id("catalog-panel")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -729,11 +1041,7 @@ impl Manager {
             } else {
                 "个变量"
             };
-            let scroll = if parameters {
-                &self.catalog.parameter_scroll
-            } else {
-                &self.catalog.list_scroll
-            };
+            let scroll = self.catalog_scroll(section);
             let mut list = div()
                 .id("catalog-items")
                 .accessibility_id("catalog-items")
@@ -745,6 +1053,11 @@ impl Manager {
                 .flex_col()
                 .overflow_y_scroll()
                 .track_scroll(scroll)
+                .on_drop(
+                    cx.listener(|view, payload: &CatalogDragPayload, window, cx| {
+                        view.finish_catalog_drag(payload, window, cx);
+                    }),
+                )
                 .px_5()
                 .py_3()
                 .gap_2()
@@ -790,6 +1103,7 @@ impl Manager {
                 );
             }
             root.child(list.children(rows))
+                .children(self.operation_move_dialog(cx))
         }
     }
 
@@ -927,6 +1241,120 @@ impl Manager {
             )
     }
 
+    fn catalog_sort_row(
+        &self,
+        section: &Section,
+        index: usize,
+        count: usize,
+        id: &str,
+        name: &str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut row = catalog_row().relative();
+        if let Some(gap) = self.catalog_drag.as_ref().and_then(|drag| drag.gap) {
+            let line = || {
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.))
+                    .bg(color(EMPHASIS))
+            };
+            if gap == index {
+                row = row.child(line().top_0());
+            } else if gap == count && index + 1 == count {
+                row = row.child(line().bottom_0());
+            }
+        }
+        let automation_id = format!("catalog-drag-{index}");
+        let label = format!("排序{}「{name}」", section.item_name());
+        let focus = self.catalog.sort_focus.get(id);
+        if count < 2 || !self.catalog_sort_available() || focus.is_none() {
+            return row.child(
+                Button::new(automation_id.clone())
+                    .accessibility_id(automation_id)
+                    .accessibility_label(label)
+                    .child(operation_handle_icon())
+                    .ghost()
+                    .small()
+                    .w(px(28.))
+                    .h(px(28.))
+                    .disabled(true),
+            );
+        }
+        let payload = CatalogDragPayload {
+            section: section.clone(),
+            id: id.to_owned(),
+            epoch: self.drag_epoch,
+            route: if *section == Section::Route {
+                self.document.as_ref().map(|doc| doc.path.clone())
+            } else {
+                None
+            },
+        };
+        let click_payload = payload.clone();
+        let key_payload = payload.clone();
+        let manager = cx.weak_entity();
+        let title = format!("{}  {name}", index + 1);
+        row.child(
+            div()
+                .id(format!("catalog-sort-{id}"))
+                .accessibility_id(automation_id)
+                .role(gpui_kit::Role::Button)
+                .aria_label(label)
+                .aria_description("拖动排序，点击可指定位置，Alt+↑/↓ 可逐项移动")
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .hover(|style| style.bg(color(SELECTED)))
+                .focus_visible(|style| style.border_1().border_color(color(EMPHASIS)))
+                .w(px(28.))
+                .h(px(28.))
+                .flex_shrink_0()
+                .track_focus(focus.unwrap())
+                .tab_stop(true)
+                .child(operation_handle_icon())
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.open_move_target(MoveTarget::Catalog(click_payload.clone()), window, cx);
+                }))
+                .on_key_down(cx.listener(
+                    move |view, event: &gpui_kit::KeyDownEvent, window, cx| {
+                        let mods = event.keystroke.modifiers;
+                        if !mods.alt || mods.control || mods.shift || mods.platform {
+                            return;
+                        }
+                        let Some((from, count)) = view.catalog_sort_indices(&key_payload) else {
+                            return;
+                        };
+                        let to = match event.keystroke.key.as_str() {
+                            "up" => from.checked_sub(1),
+                            "down" => Some(from + 1).filter(|to| *to < count),
+                            _ => return,
+                        };
+                        if let Some(to) = to {
+                            view.action(
+                                Action::Catalog(CatalogAction::Move(key_payload.clone(), to)),
+                                window,
+                                cx,
+                            );
+                        }
+                        cx.stop_propagation();
+                    },
+                ))
+                .on_drag(payload, move |payload, _, window, cx| {
+                    let _ = manager.update(cx, |view, cx| {
+                        view.begin_catalog_drag(payload.clone(), window, cx)
+                    });
+                    cx.new(|_| CatalogDragPreview {
+                        manager: manager.clone(),
+                        payload: payload.clone(),
+                        title: title.clone(),
+                    })
+                }),
+        )
+    }
+
     fn catalog_group_rows(&self, cx: &Context<Self>) -> Vec<Div> {
         self.library
             .value
@@ -940,7 +1368,15 @@ impl Manager {
                 } else {
                     "已禁用"
                 };
-                catalog_row()
+                let row = self.catalog_sort_row(
+                    &Section::Groups,
+                    i,
+                    self.library.value.groups.len(),
+                    id,
+                    &group.name,
+                    cx,
+                );
+                row
                     .child(
                         div()
                             .flex_1()
@@ -1033,7 +1469,15 @@ impl Manager {
             .iter()
             .enumerate()
             .map(|(i, variable)| {
-                catalog_row()
+                let row = self.catalog_sort_row(
+                    section,
+                    i,
+                    variables.len(),
+                    &variable.id,
+                    &variable.name,
+                    cx,
+                );
+                row
                     .child(
                         div()
                             .flex()
@@ -1090,6 +1534,32 @@ impl Manager {
             })
             .collect()
     }
+}
+
+struct CatalogDragPreview {
+    manager: WeakEntity<Manager>,
+    payload: CatalogDragPayload,
+    title: String,
+}
+
+impl Render for CatalogDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.manager.upgrade().is_some_and(|manager| {
+            manager
+                .read(cx)
+                .catalog_drag
+                .as_ref()
+                .is_some_and(|drag| drag.payload == self.payload)
+        }) {
+            return div();
+        }
+        super::interaction::list_drag_preview(self.title.clone())
+    }
+}
+
+fn move_catalog_row<T>(items: &mut Vec<T>, from: usize, to: usize) {
+    let item = items.remove(from);
+    items.insert(to, item);
 }
 
 fn catalog_field(label: &'static str, control: impl IntoElement) -> Div {

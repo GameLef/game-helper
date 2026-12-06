@@ -1,5 +1,11 @@
 //! Native action-list gestures and the explicit move-to-position alternative.
+use super::catalog::CatalogDragPayload;
 use super::*;
+
+pub(super) enum MoveTarget {
+    Operation(usize),
+    Catalog(CatalogDragPayload),
+}
 use crate::workspace_theme::*;
 use gpui_kit::component::{FocusTrapElement, Sizable, button::ButtonVariants, input::Input};
 use gpui_kit::{
@@ -64,24 +70,28 @@ impl Render for OperationDragPreview {
         if !visible {
             return div();
         }
-        div()
-            .max_w(px(320.))
-            .px_3()
-            .py_2()
-            .bg(color(SELECTED))
-            .text_color(color(TEXT))
-            .border_1()
-            .border_color(color(EMPHASIS))
-            .rounded(px(4.))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .child(self.title.clone())
+        list_drag_preview(self.title.clone())
     }
 }
 
+pub(super) fn list_drag_preview(title: String) -> Div {
+    div()
+        .max_w(px(320.))
+        .px_3()
+        .py_2()
+        .bg(color(SELECTED))
+        .text_color(color(TEXT))
+        .border_1()
+        .border_color(color(EMPHASIS))
+        .rounded(px(4.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .child(title)
+}
+
 impl Manager {
-    fn operation_interaction_available(&self) -> bool {
+    pub(super) fn operation_interaction_available(&self) -> bool {
         !self.busy && !self.opening_route && !self.ui_closing && self.confirmation.is_none()
     }
 
@@ -104,12 +114,17 @@ impl Manager {
                 .any(|op| op.ui_id == payload.ui_id)
     }
 
+    pub(super) fn has_list_drag(&self) -> bool {
+        self.drag.is_some() || self.point_drag.is_some() || self.catalog_drag.is_some()
+    }
+
     pub(super) fn cancel_list_drag(&mut self, cx: &mut Context<Self>) {
         self.drag_scroll.stop();
-        self.move_operation = None;
+        self.move_target = None;
         let windows = [
             self.drag.take().map(|drag| drag.window),
             self.point_drag.take().map(|drag| drag.window),
+            self.catalog_drag.take().map(|drag| drag.window),
         ];
         for window in windows.into_iter().flatten() {
             // Structural changes can call this without a Window. Release GPUI's
@@ -133,7 +148,7 @@ impl Manager {
             return;
         }
         self.drag_scroll.stop();
-        self.move_operation = None;
+        self.move_target = None;
         self.point_drag = None;
         if let Some(op) = self
             .operation_fields
@@ -258,14 +273,14 @@ impl Manager {
     }
 
     pub(super) fn operation_drag_released(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.drag.is_none() && self.point_drag.is_none() {
+        if !self.has_list_drag() {
             return;
         }
         self.drag_scroll.stop();
         // on_drop must run before outside-release cleanup, regardless of the
         // listener registration order of the parent and scrolling children.
         cx.defer_in(window, |view, window, cx| {
-            if view.drag.is_some() || view.point_drag.is_some() {
+            if view.has_list_drag() {
                 view.cancel_list_drag(cx);
                 cx.stop_active_drag(window);
             }
@@ -321,7 +336,7 @@ impl Manager {
             .track_focus(&operation.drag_focus)
             .tab_stop(true)
             .on_click(cx.listener(move |view, _, window, cx| {
-                view.open_operation_move(index, window, cx);
+                view.open_move_target(MoveTarget::Operation(index), window, cx);
             }))
             .on_key_down(
                 cx.listener(move |view, event: &gpui_kit::KeyDownEvent, window, cx| {
@@ -378,12 +393,32 @@ impl Manager {
             })
     }
 
-    fn open_operation_move(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.operation_interaction_available() || index >= self.operation_fields.len() {
+    fn move_target_info(&self, target: &MoveTarget) -> Option<(usize, usize, &'static str)> {
+        match target {
+            MoveTarget::Operation(index) => {
+                let count = self.operation_fields.len();
+                (*index < count).then_some((*index, count, "动作"))
+            }
+            MoveTarget::Catalog(payload) => self
+                .catalog_sort_indices(payload)
+                .map(|(index, count)| (index, count, payload.section.item_name())),
+        }
+    }
+
+    pub(super) fn open_move_target(
+        &mut self,
+        target: MoveTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.operation_interaction_available() {
             return;
         }
+        let Some((index, _, _)) = self.move_target_info(&target) else {
+            return;
+        };
         self.cancel_list_drag(cx);
-        self.move_operation = Some(index);
+        self.move_target = Some(target);
         self.move_position.update(cx, |input, cx| {
             input.set_value((index + 1).to_string(), window, cx);
         });
@@ -395,10 +430,14 @@ impl Manager {
     }
 
     pub(super) fn cancel_operation_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.move_operation.take()
-            && let Some(op) = self.operation_fields.get(index)
-        {
-            op.drag_focus.focus(window, cx);
+        match self.move_target.take() {
+            Some(MoveTarget::Operation(index)) => {
+                if let Some(op) = self.operation_fields.get(index) {
+                    op.drag_focus.focus(window, cx);
+                }
+            }
+            Some(MoveTarget::Catalog(payload)) => self.focus_catalog_sort(&payload, window, cx),
+            None => {}
         }
         cx.notify();
     }
@@ -407,40 +446,54 @@ impl Manager {
         if !self.operation_interaction_available() {
             return;
         }
-        let Some(from) = self.move_operation else {
+        let Some((from, count, _)) = self
+            .move_target
+            .as_ref()
+            .and_then(|target| self.move_target_info(target))
+        else {
             return;
         };
-        let position = self.move_position.read(cx).value().trim().parse::<usize>();
-        let count = self.operation_fields.len();
-        let Ok(position) = position else {
-            self.error(anyhow::anyhow!("请输入 1 到 {count} 之间的动作位置"));
+        let Ok(position @ 1..) = self.move_position.read(cx).value().trim().parse::<usize>() else {
+            self.error(anyhow::anyhow!("请输入 1 到 {count} 之间的位置"));
             cx.notify();
             return;
         };
-        if position == 0 || position > count || from >= count {
-            self.error(anyhow::anyhow!("请输入 1 到 {count} 之间的动作位置"));
+        if position > count {
+            self.error(anyhow::anyhow!("请输入 1 到 {count} 之间的位置"));
             cx.notify();
             return;
         }
-        self.move_operation = None;
-        if from != position - 1 {
-            self.action(
-                Action::MoveOpTo {
-                    from,
-                    to: position - 1,
-                },
-                window,
-                cx,
-            );
-        }
-        if let Some(op) = self.operation_fields.get(position - 1) {
-            op.drag_focus.focus(window, cx);
+        let to = position - 1;
+        match self.move_target.take().unwrap() {
+            MoveTarget::Operation(_) => {
+                if from != to {
+                    self.action(Action::MoveOpTo { from, to }, window, cx);
+                }
+                if let Some(op) = self.operation_fields.get(to) {
+                    op.drag_focus.focus(window, cx);
+                }
+            }
+            MoveTarget::Catalog(payload) => {
+                if let Some(focus) = self.catalog_sort_focus_handle(&payload) {
+                    focus.focus(window, cx);
+                }
+                self.action(
+                    Action::Catalog(CatalogAction::Move(payload, to)),
+                    window,
+                    cx,
+                );
+            }
         }
         cx.notify();
     }
 
     pub(super) fn operation_move_dialog(&self, cx: &Context<Self>) -> Option<Div> {
-        let index = self.move_operation?;
+        let target = self.move_target.as_ref()?;
+        let (index, count, item) = self.move_target_info(target)?;
+        let prefix = match target {
+            MoveTarget::Operation(_) => "operation-move",
+            MoveTarget::Catalog(_) => "catalog-move",
+        };
         Some(
             div()
                 .absolute()
@@ -453,10 +506,10 @@ impl Manager {
                 .pt_4()
                 .child(OperationMoveFocus {
                     child: div()
-                        .id("operation-move-dialog")
-                        .accessibility_id("operation-move-dialog")
+                        .id(format!("{prefix}-dialog"))
+                        .accessibility_id(format!("{prefix}-dialog"))
                         .role(gpui_kit::Role::Dialog)
-                        .aria_label(format!("移动动作 {}", index + 1))
+                        .aria_label(format!("移动{item} {}", index + 1))
                         .w(px(300.))
                         .max_w_full()
                         .p_4()
@@ -467,14 +520,11 @@ impl Manager {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child(format!("将动作 {} 移动到", index + 1))
+                        .child(format!("将{item} {} 移动到", index + 1))
                         .child(
                             Input::new(&self.move_position)
-                                .accessibility_id("operation-move-position")
-                                .aria_label(format!(
-                                    "目标动作位置，1 到 {}",
-                                    self.operation_fields.len()
-                                ))
+                                .accessibility_id(format!("{prefix}-position"))
+                                .aria_label(format!("目标{item}位置，1 到 {count}"))
                                 .disabled(!self.operation_interaction_available())
                                 .w_full(),
                         )
@@ -484,8 +534,8 @@ impl Manager {
                                 .gap_2()
                                 .justify_end()
                                 .child(
-                                    Button::new("operation-move-cancel")
-                                        .accessibility_id("operation-move-cancel")
+                                    Button::new(format!("{prefix}-cancel"))
+                                        .accessibility_id(format!("{prefix}-cancel"))
                                         .label("取消")
                                         .small()
                                         .h(px(32.))
@@ -494,8 +544,8 @@ impl Manager {
                                         })),
                                 )
                                 .child(
-                                    Button::new("operation-move-confirm")
-                                        .accessibility_id("operation-move-confirm")
+                                    Button::new(format!("{prefix}-confirm"))
+                                        .accessibility_id(format!("{prefix}-confirm"))
                                         .label("移动")
                                         .primary()
                                         .small()

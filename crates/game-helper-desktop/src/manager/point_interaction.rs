@@ -85,7 +85,7 @@ impl Manager {
         }
         self.drag_scroll.stop();
         self.drag = None;
-        self.move_operation = None;
+        self.move_target = None;
         if let Some(focus) = self.point_drag_focus.get(payload.from) {
             focus.focus(window, cx);
         }

@@ -29,14 +29,14 @@ use std::{
 
 mod catalog;
 mod steps;
-use catalog::{Catalog, CatalogAction};
+use catalog::{Catalog, CatalogAction, CatalogDragState};
 use steps::{StepAction, StepEditor};
 mod hotkey_capture;
 mod interaction;
 mod persistence;
 mod point_interaction;
 mod view;
-use interaction::OperationDragState;
+use interaction::{MoveTarget, OperationDragState};
 use point_interaction::PointDragState;
 
 #[derive(Clone)]
@@ -190,7 +190,8 @@ pub struct Manager {
     drag: Option<OperationDragState>,
     drag_scroll: gpui_kit::base::AutoScroll,
     drag_epoch: u64,
-    move_operation: Option<usize>,
+    catalog_drag: Option<CatalogDragState>,
+    move_target: Option<MoveTarget>,
     move_position: Entity<InputState>,
     ui_state: ManagerUiState,
     ui_persisted_state: ManagerUiState,
@@ -314,7 +315,8 @@ impl Manager {
             drag: None,
             drag_scroll: gpui_kit::base::AutoScroll::default(),
             drag_epoch: 0,
-            move_operation: None,
+            catalog_drag: None,
+            move_target: None,
             move_position: cx.new(|cx| InputState::new(window, cx).placeholder("输入目标序号")),
             ui_state: ManagerUiState::default(),
             ui_persisted_state: ManagerUiState::default(),
@@ -1206,7 +1208,7 @@ impl Render for Manager {
             || self.opening_route
             || self.ui_closing
             || !window.is_window_active())
-            && (self.drag.is_some() || self.point_drag.is_some())
+            && self.has_list_drag()
         {
             self.cancel_list_drag(cx);
         }
@@ -1214,6 +1216,7 @@ impl Render for Manager {
             self.confirmation_focus.focus(window, cx);
         }
         self.confirmation_visible = showing;
+        self.sync_catalog_sort_focus(cx);
         self.render_workspace(window, cx)
     }
 }

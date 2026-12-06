@@ -2077,6 +2077,11 @@ impl Manager {
         }
         root.id("manager-root")
             .on_drag_move(cx.listener(
+                |view, event: &gpui_kit::DragMoveEvent<super::catalog::CatalogDragPayload>, window, cx| {
+                    view.move_catalog_drag(event, window, cx);
+                },
+            ))
+            .on_drag_move(cx.listener(
                 |view,
                  event: &gpui_kit::DragMoveEvent<super::point_interaction::PointDragPayload>,
                  window,
@@ -2111,11 +2116,11 @@ impl Manager {
                         return;
                     }
                     if event.keystroke.key == "escape" {
-                        if view.drag.is_some() || view.point_drag.is_some() {
+                        if view.has_list_drag() {
                             view.cancel_list_drag(cx);
                             cx.stop_active_drag(window);
                             cx.stop_propagation();
-                        } else if view.move_operation.is_some() {
+                        } else if view.move_target.is_some() {
                             view.cancel_operation_move(window, cx);
                             cx.stop_propagation();
                         }

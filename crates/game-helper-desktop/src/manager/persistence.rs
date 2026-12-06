@@ -425,7 +425,6 @@ impl Manager {
         self.flush(cx)?;
         self.cancel_list_drag(cx);
         self.drag_epoch = self.drag_epoch.wrapping_add(1);
-        self.move_operation = None;
         let mut route = self
             .document
             .as_ref()
