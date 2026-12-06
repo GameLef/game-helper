@@ -3,7 +3,7 @@ use anyhow::{bail, ensure};
 
 pub(super) fn route(raw: &Value) -> Result<Route> {
     ensure!(raw.is_object(), "路线文件必须是 YAML 对象");
-    ensure!(raw["format"] == FORMAT, "format 必须是 {FORMAT}");
+    ensure!(raw["format"] == FORMAT, "仅支持 route/v2 格式（format）");
     let name = required_string(&raw["name"], "路线.name")?;
     let target = &raw["target"];
     ensure!(target.is_object(), "target 必须是对象");
@@ -31,7 +31,7 @@ pub(super) fn route(raw: &Value) -> Result<Route> {
                 .as_u64()
                 .filter(|n| *n > 0)
                 .with_context(|| format!("{location}: id 必须是正整数"))?;
-            // Legacy point-level pos is ignored; only operation coordinates execute.
+            // 点位仅组织动作，坐标属于具体动作。
             let operations = match point.get("operations") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(value) => value
@@ -39,7 +39,7 @@ pub(super) fn route(raw: &Value) -> Result<Route> {
                     .with_context(|| format!("{location}.operations 必须是列表"))?
                     .iter()
                     .enumerate()
-                    .map(|(i, op)| operation(op, &format!("{location}.operations[{i}]")))
+                    .map(|(i, op)| source_operation(op, &format!("{location}.operations[{i}]"), 0))
                     .collect::<Result<_>>()?,
             };
             Ok(Point {
@@ -51,10 +51,11 @@ pub(super) fn route(raw: &Value) -> Result<Route> {
         })
         .collect::<Result<_>>()?;
     Ok(Route {
-        format: FORMAT.into(),
+        format: raw["format"].as_str().unwrap().into(),
         name,
         note: text(&raw["note"]),
         target,
+        variables: declarations(raw.get("variables"), "variables", false)?,
         points,
     })
 }
@@ -102,7 +103,7 @@ fn number(value: &Value, location: &str, integer: bool, min: Option<f64>) -> Res
     ensure!(min.is_none_or(|m| n >= m), "{location}: 小于允许的最小值");
     Ok(value.clone())
 }
-fn operation(raw: &Value, location: &str) -> Result<Operation> {
+pub(super) fn atomic(raw: &Value, location: &str) -> Result<Operation> {
     ensure!(raw.is_object(), "{location}: 操作必须是对象");
     let kind = raw["type"]
         .as_str()
@@ -125,6 +126,7 @@ fn operation(raw: &Value, location: &str) -> Result<Operation> {
         }
     }
     match kind {
+        OpKind::Group | OpKind::GroupRef => bail!("{location}: 执行缓存中不能含组节点"),
         OpKind::Click => {
             params.insert(
                 "pos".into(),
@@ -213,4 +215,109 @@ fn operation(raw: &Value, location: &str) -> Result<Operation> {
         bail!("{location}: 参数不能覆盖操作类型");
     }
     Ok(Operation { kind, name, params })
+}
+
+pub(super) fn declarations(
+    value: Option<&Value>,
+    loc: &str,
+    parameters: bool,
+) -> Result<Vec<Variable>> {
+    let Some(value) = value else {
+        return Ok(vec![]);
+    };
+    let vars: Vec<Variable> = serde_json::from_value(value.clone())
+        .with_context(|| format!("{loc}: 变量定义格式错误"))?;
+    unique_ids(vars.iter().map(|v| (v.id.as_str(), v.name.as_str())), loc)?;
+    for var in &vars {
+        let loc = format!("{loc}.{}", var.name);
+
+        if let Some((scope, _)) = binding(&var.value, &loc)? {
+            ensure!(
+                parameters && scope == "global",
+                "{loc}: 变量须使用固定值，形参默认值可引用全局变量"
+            );
+        } else {
+            var.kind.check(&var.value, &loc)?;
+        }
+    }
+    Ok(vars)
+}
+
+pub(super) fn source_operation(raw: &Value, loc: &str, depth: usize) -> Result<Operation> {
+    ensure!(depth < MAX_GROUP_DEPTH, "{loc}: 组嵌套超过 64 层");
+    ensure!(raw.is_object(), "{loc}: 操作必须是对象");
+    let enabled = match raw.get("enabled") {
+        Some(v) => v
+            .as_bool()
+            .with_context(|| format!("{loc}.enabled: 必须是布尔值"))?,
+        None => true,
+    };
+    let name = match raw.get("name") {
+        Some(v) => v
+            .as_str()
+            .with_context(|| format!("{loc}.name: 必须是字符串"))?
+            .into(),
+        None => String::new(),
+    };
+    let mut op = match raw["type"].as_str() {
+        Some("group" | "group_ref") => {
+            let inline = raw["type"] == "group";
+            let mut op = if inline {
+                let mut op = Operation::new(OpKind::Group, [0.5, 0.5]);
+                let params =
+                    declarations(raw.get("parameters"), &format!("{loc}.parameters"), true)?;
+                if !params.is_empty() {
+                    op.params.insert("parameters".into(), json!(params));
+                }
+                let ops = raw["operations"]
+                    .as_array()
+                    .with_context(|| format!("{loc}.operations 必须是列表"))?;
+                let ops = ops
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| source_operation(o, &format!("{loc}.operations[{i}]"), depth + 1))
+                    .collect::<Result<Vec<_>>>()?;
+                op.params.insert("operations".into(), json!(ops));
+                op
+            } else {
+                Operation::group_ref(&required_string(
+                    &raw["groupId"],
+                    &format!("{loc}.groupId"),
+                )?)
+            };
+            if let Some(args) = raw.get("arguments") {
+                let args = args
+                    .as_object()
+                    .with_context(|| format!("{loc}.arguments: 必须是形参 ID 到实参的映射"))?;
+                for (key, v) in args {
+                    ensure!(!key.trim().is_empty(), "{loc}.arguments: 形参 ID 不能为空");
+                    binding(v, &format!("{loc}.arguments.{key}"))?;
+                }
+                if !args.is_empty() {
+                    op.params.insert("arguments".into(), json!(args));
+                }
+            }
+            op.name = name;
+            op
+        }
+        _ => {
+            let mut concrete = raw.clone();
+            let kind: OpKind = serde_json::from_value(raw["type"].clone())
+                .with_context(|| format!("{loc}: 未知操作类型"))?;
+            let mut bindings = Map::new();
+            for &field in fields_for(kind) {
+                if let Some(v) = raw.get(field) {
+                    if binding(v, &format!("{loc}.{field}"))?.is_some() {
+                        bindings.insert(field.into(), v.clone());
+                        concrete[field] = field_kind(kind, field).unwrap().default_value();
+                    }
+                }
+            }
+            let mut op = atomic(&concrete, loc)?;
+            op.params.extend(bindings);
+            op
+        }
+    };
+    op.set_enabled(enabled);
+    Ok(op)
 }

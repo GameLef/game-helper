@@ -2,11 +2,12 @@
 use anyhow::{Context as _, Result, ensure};
 use game_helper_core::{
     document::{EditMode, RouteDocument},
+    library_store::SharedLibraryFile,
     manager_ui::{
         ManagerUiFile, ManagerUiState, OperationUiState, PointUiKey, PointUiState,
         normalize_route_key,
     },
-    route::{OpKind, Operation, Point},
+    route::{OpKind, Operation, Point, SharedLibrary},
     storage::{self, AppPaths, ConfigFile, CursorState, DiskSnapshot, RouteEntry},
 };
 use game_helper_windows::daemon::{DaemonClient, DaemonStatus};
@@ -26,6 +27,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod catalog;
+mod steps;
+use catalog::{Catalog, CatalogAction};
+use steps::{StepAction, StepEditor};
 mod hotkey_capture;
 mod interaction;
 mod persistence;
@@ -37,6 +42,8 @@ use point_interaction::PointDragState;
 #[derive(Clone)]
 enum Action {
     ToggleLibrary,
+    Step(StepAction),
+    Catalog(CatalogAction),
     ToggleProperties,
     ToggleFiles,
     ToggleService,
@@ -119,12 +126,14 @@ fn parameter_choices(key: &str) -> Option<Vec<ParameterChoice>> {
     )
 }
 enum OperationInput {
+    Binding(serde_json::Value),
     Text(Entity<InputState>, bool),
     Choice(Entity<SelectState<Vec<ParameterChoice>>>),
 }
 impl OperationInput {
     fn value(&self, cx: &App) -> Result<serde_json::Value> {
         match self {
+            Self::Binding(value) => Ok(value.clone()),
             Self::Text(input, is_text) => {
                 let text = input.read(cx).value().to_string();
                 if *is_text {
@@ -142,6 +151,7 @@ impl OperationInput {
     }
 }
 struct OperationFields {
+    descriptor: Operation,
     ui_id: u64,
     drag_focus: FocusHandle,
     kind: OpKind,
@@ -154,6 +164,9 @@ struct OperationFields {
 pub struct Manager {
     paths: AppPaths,
     config: Option<ConfigFile>,
+    library: SharedLibraryFile,
+    catalog: Catalog,
+    steps: StepEditor,
     routes: Vec<RouteEntry>,
     document: Option<RouteDocument>,
     search: Entity<InputState>,
@@ -275,6 +288,9 @@ impl Manager {
         let mut view = Self {
             paths: paths.clone(),
             config: None,
+            library: SharedLibraryFile::default(),
+            catalog: Catalog::new(window, cx),
+            steps: StepEditor::default(),
             search,
             library_open: None,
             properties_open: false,
@@ -341,10 +357,11 @@ impl Manager {
                     ConfigFile::open(paths.config())?,
                     storage::list_routes(&paths)?,
                     ManagerUiFile::open(&paths),
+                    SharedLibraryFile::open(&paths),
                 ))
             },
             |v, result, window, cx| match result {
-                Ok((config, routes, ui)) => {
+                Ok((config, routes, ui, library)) => {
                     match ui {
                         Ok(file) => {
                             v.ui_persisted_state = file.state.clone();
@@ -360,6 +377,10 @@ impl Manager {
                     v.config = Some(config);
                     v.routes = routes;
                     v.status = "就绪".into();
+                    match library {
+                        Ok(library) => v.library = library,
+                        Err(e) => v.error(e.context("读取共享库失败")),
+                    }
                     if auto {
                         v.action(Action::Start, window, cx);
                     }
@@ -468,27 +489,7 @@ impl Manager {
                 let point = route.points.get_mut(index).context("选中的点位已不存在")?;
                 point.name = self.text("point_name", cx);
                 point.note = self.text("point_note", cx);
-                point.operations = self
-                    .operation_fields
-                    .iter()
-                    .enumerate()
-                    .map(|(index, row)| {
-                        let mut params = serde_json::Map::new();
-                        for (key, input) in &row.fields {
-                            let value = input.value(cx).with_context(|| {
-                                format!("operations[{index}].{key}: 参数格式错误")
-                            })?;
-                            if key != "jitter" || value.as_f64() != Some(0.0) {
-                                params.insert(key.clone(), value);
-                            }
-                        }
-                        Ok(Operation {
-                            kind: row.kind,
-                            name: row.name.read(cx).value().to_string(),
-                            params,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                self.flush_steps(&mut route, cx)?;
             }
             if &route != doc.route() {
                 doc.edit(|r| *r = route)?;
@@ -501,6 +502,8 @@ impl Manager {
         Ok(())
     }
     fn install(&mut self, doc: RouteDocument, window: &mut Window, cx: &mut Context<Self>) {
+        self.catalog.close();
+        self.refresh_library(Some(&doc));
         self.cancel_list_drag(cx);
         if self.ui_discard_pending {
             self.restore_discarded_ui();
@@ -576,97 +579,24 @@ impl Manager {
             .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
     }
     fn sync_point(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let restored = self.restore_operation_states();
-        self.operation_fields.clear();
-        self.operation_subscriptions.clear();
-        if let Some(p) = self
+        self.steps.reset_context();
+        if let Some(point) = self
             .document
             .as_ref()
-            .and_then(|d| self.selected.and_then(|i| d.route().points.get(i)))
-            .cloned()
+            .and_then(|doc| self.selected.and_then(|i| doc.route().points.get(i)))
         {
-            self.set("point_name", p.name.clone(), window, cx);
-            self.set("point_note", p.note.clone(), window, cx);
-            let position = p.action_position();
-            for (op_index, op) in p.operations.into_iter().enumerate() {
-                let name = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder("例如：打开仓库")
-                        .default_value(op.name)
-                });
-                self.operation_subscriptions.push(cx.subscribe(
-                    &name,
-                    |v, _, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            v.form_pending = true;
-                            cx.notify();
-                        }
-                    },
-                ));
-                let mut params = Operation::new(op.kind, position).params;
-                params.extend(op.params);
-                params
-                    .entry("jitter".to_string())
-                    .or_insert(serde_json::json!(0));
-                let mut fields = Vec::new();
-                for (key, value) in params {
-                    let input = if let Some(choices) = parameter_choices(&key) {
-                        let selected = choices
-                            .iter()
-                            .position(|choice| choice.value == value)
-                            .map(gpui_kit::component::IndexPath::new);
-                        let state = cx.new(|cx| SelectState::new(choices, selected, window, cx));
-                        self.operation_subscriptions.push(cx.subscribe(
-                            &state,
-                            |v, _, event: &SelectEvent<Vec<ParameterChoice>>, cx| {
-                                if matches!(event, SelectEvent::Confirm(Some(_))) {
-                                    v.form_pending = true;
-                                    cx.notify();
-                                }
-                            },
-                        ));
-                        OperationInput::Choice(state)
-                    } else {
-                        let is_text = value.is_string();
-                        let text = value
-                            .as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| value.to_string());
-                        let input = cx.new(|cx| {
-                            InputState::new(window, cx)
-                                .placeholder(key.clone())
-                                .default_value(text)
-                        });
-                        self.operation_subscriptions.push(cx.subscribe(
-                            &input,
-                            |v, _, event: &InputEvent, cx| {
-                                if matches!(event, InputEvent::Change) {
-                                    v.form_pending = true;
-                                    cx.notify();
-                                }
-                            },
-                        ));
-                        OperationInput::Text(input, is_text)
-                    };
-                    fields.push((key, input));
-                }
-                self.operation_fields.push(OperationFields {
-                    ui_id: restored
-                        .get(op_index)
-                        .map(|s| s.id)
-                        .unwrap_or(op_index as u64 + 1),
-                    drag_focus: cx.focus_handle(),
-                    kind: op.kind,
-                    name,
-                    expanded: restored.get(op_index).is_none_or(|s| s.expanded),
-                    toggle_focus: cx.focus_handle(),
-                    fields,
-                });
-            }
+            self.set("point_name", point.name.clone(), window, cx);
+            self.set("point_note", point.note.clone(), window, cx);
         }
+        self.sync_steps(window, cx);
         self.form_pending = false;
     }
     fn gate(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if self.definition_steps_open() {
+            self.error(anyhow::anyhow!("请先保存或取消共享组步骤编辑"));
+            cx.notify();
+            return;
+        }
         if self.busy || self.ui_closing {
             self.status = "正在处理，请稍候".into();
             return;
@@ -711,6 +641,17 @@ impl Manager {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         match action {
+            Action::Step(action) => self.perform_step(action, window, cx)?,
+            Action::Catalog(action) => self.perform_catalog(action, window, cx)?,
+            Action::AddOp(kind, at) if !self.steps.at_point_root() => {
+                self.perform_step(StepAction::Add(kind, at), window, cx)?
+            }
+            Action::RemoveOp(index) if !self.steps.at_point_root() => {
+                self.perform_step(StepAction::Remove(index), window, cx)?
+            }
+            Action::MoveOpTo { from, to } if !self.steps.at_point_root() => {
+                self.perform_step(StepAction::Move(from, to), window, cx)?
+            }
             Action::ToggleLibrary => {
                 let wide = window.viewport_size().width >= gpui_kit::px(1100.);
                 self.library_open = Some(!self.library_open.unwrap_or(wide));
@@ -902,6 +843,7 @@ impl Manager {
                     },
                     move |v, result, w, cx| match result {
                         Ok((doc, saved, notice, entries)) => {
+                            v.refresh_library(Some(&doc));
                             v.document = Some(doc);
                             if let Ok(entries) = entries {
                                 v.routes = entries;
@@ -1133,7 +1075,9 @@ impl Manager {
                         if exists && !overwrite {
                             return Ok(Err((stem, text)));
                         }
-                        Ok(Ok(RouteDocument::from_source(path, &text, overwrite)?))
+                        Ok(Ok(RouteDocument::import_portable(
+                            &paths, path, &text, overwrite,
+                        )?))
                     },
                     |v, r, w, cx| match r {
                         Ok(Ok(d)) => {
@@ -1180,7 +1124,7 @@ impl Manager {
                     .document
                     .as_ref()
                     .context("请选择路线")?
-                    .export_source()?;
+                    .export_portable(&self.paths)?;
                 let receiver = cx.prompt_for_new_path(&self.paths.routes(), Some("导出路线.yaml"));
                 self.busy = true;
                 self.job = Some(cx.spawn_in(window, async move |weak, cx| {

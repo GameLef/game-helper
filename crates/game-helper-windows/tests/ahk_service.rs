@@ -31,6 +31,7 @@ const CONFIG: &str = r#"{"hotkeys":{"stopAll":"^!+F24","bindings":[
 const PROBE: &str = r#"
 OnMessage(DllCall("RegisterWindowMessage", "str", "GameHelperDaemon_PrivateTestProbe", "uint"), DAEMON_PrivateTestProbe)
 DAEMON_PrivateTestProbe(operation, parameter, *) {
+    static target := 0
     switch operation {
         case 1: return DAEMON_CaptureOwner
         case 2: return DAEMON_Paused ? 1 : 0
@@ -53,10 +54,164 @@ DAEMON_PrivateTestProbe(operation, parameter, *) {
             && DAEMON_StopConflicts("^f12", "<^f12")
             && DAEMON_StopConflicts("f12 up", "f12")
             && !DAEMON_StopConflicts("^f12", "!f12")
+        case 9:
+            target := Gui(, "ReplayProbe / " DAEMON_WinTitle)
+            target.AddText(, "路线回放测试窗口")
+            target.Show("w340 h120")
+            return target.Hwnd
         default: return 0
     }
 }
+
 "#;
+
+/// 只发送私有测试配置注册的组合键，测试使用的路线只包含等待动作。
+fn test_hotkey(last: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let keys = [VK_CONTROL, VK_MENU, VK_SHIFT, last];
+    let inputs: Vec<_> = keys
+        .iter()
+        .map(|key| (key, KEYBD_EVENT_FLAGS(0)))
+        .chain(keys.iter().rev().map(|key| (key, KEYEVENTF_KEYUP)))
+        .map(|(key, flags)| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: *key,
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        })
+        .collect();
+    assert_eq!(
+        unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) },
+        inputs.len() as u32
+    );
+}
+
+#[test]
+#[ignore = "使用隔离窗口和私有快捷键，须独占前台"]
+fn published_steps_replay_with_hotkeys_snapshot_and_stop() {
+    use game_helper_core::{library_store::SharedLibraryFile, route::Route, storage::cache_route};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F23, VK_F24};
+    let service = Service::start();
+    let paths = &service.client.paths;
+    let hwnd = service.probe(9);
+    assert_ne!(hwnd, 0);
+    // 测试进程由后台终端启动，先把输入焦点交给自己创建的测试窗口。
+    let target = HWND(hwnd as *mut _);
+    unsafe {
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        let current = GetCurrentThreadId();
+        let foreground = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let attached = foreground != 0
+            && foreground != current
+            && AttachThreadInput(current, foreground, true).as_bool();
+        let _ = SetForegroundWindow(target);
+        if attached {
+            let _ = AttachThreadInput(current, foreground, false);
+        }
+    }
+    let log = || {
+        let path = fs::read_dir(paths.root.join("logs"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::read_to_string(path).unwrap_or_default()
+    };
+    let wait_for = |stage: &str, condition: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(7);
+        while !condition() {
+            assert!(
+                Instant::now() < until,
+                "私有窗口回放超时（{stage}）\n{}",
+                log()
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    };
+    let source = format!(
+        r#"format: route/v2
+name: Winner
+target: {{title: 'ReplayProbe / {}'}}
+points:
+  - id: 1
+    operations:
+      - {{type: group_ref, groupId: outer}}
+  - id: 2
+    operations:
+      - {{type: wait, ms: 100, enabled: false}}
+"#,
+        service.client_title()
+    );
+    let mut library = SharedLibraryFile::open(paths).unwrap();
+    library.value = serde_json::from_value(serde_json::json!({ "variables":[
+        {"id":"delay","name":"等待","kind":"duration","value":17}],
+        "groups":[{"id":"inner","name":"内层","operations":[{"type":"wait","ms":{"global":"delay"}}]},
+                  {"id":"outer","name":"外层","operations":[{"type":"group_ref","groupId":"inner"},{"type":"wait","ms":19}]}]
+    })).unwrap();
+    fs::write(paths.route_path("Winner").unwrap(), &source).unwrap();
+    library.save(paths).unwrap();
+    let route = Route::parse(&source).unwrap();
+    cache_route(paths, "Winner", &route).unwrap();
+    service.client.run_route("Winner", 1, 1).unwrap();
+    wait_for("试跑嵌套组", &|| {
+        log().contains("op wait 19ms") && !service.client.status().unwrap().busy
+    });
+    let first = log();
+    assert!(first.find("op wait 17ms").unwrap() < first.find("op wait 19ms").unwrap());
+
+    // 固定同一修改时间，覆盖仅用秒级 mtime 判断缓存是否过期的回归。
+    let path = paths.cache_path("Winner").unwrap();
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let updated = source.replace("groupId: outer", "groupId: inner");
+    let mut fast = Route::parse(&updated).unwrap();
+    fast.points[0].operations.insert(
+        0,
+        serde_json::from_value(serde_json::json!({"type":"wait","ms":23})).unwrap(),
+    );
+    cache_route(paths, "Winner", &fast).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    test_hotkey(VK_F23);
+    wait_for("读取同秒的新缓存", &|| service.probe(4) == 2);
+    assert!(log().contains("op wait 23ms"));
+    test_hotkey(VK_F23);
+    wait_for("跳过全禁用点位", &|| service.probe(4) == 3);
+    assert!(log().contains("无启用动作"));
+
+    library.value.variables[0].value = 450.into();
+    library.save(paths).unwrap();
+    service.client.run_route("Winner", 1, 1).unwrap();
+    wait_for("运行中的旧版本", &|| log().contains("op wait 450ms"));
+    library.value.groups[1].enabled = false;
+    library.save(paths).unwrap();
+    wait_for("旧版本完成最后一步", &|| {
+        log().matches("op wait 19ms").count() == 2 && !service.client.status().unwrap().busy
+    });
+    library.value.groups[1].enabled = true;
+    library.value.variables[0].value = 2000.into();
+    library.save(paths).unwrap();
+    test_hotkey(VK_F23);
+    wait_for("开始长等待", &|| log().contains("op wait 2000ms"));
+    // 点位运行期间发布新组开关，执行中的旧快照仍可通过急停打断。
+    library.value.groups[1].enabled = false;
+    library.save(paths).unwrap();
+    test_hotkey(VK_F24);
+    wait_for("急停", &|| log().contains("执行未成功，不推进"));
+    assert_eq!(service.probe(4), 3);
+    test_hotkey(VK_F23);
+    wait_for("使用禁用组快照", &|| service.probe(4) == 2);
+    assert!(!log().contains("EXCEPTION"));
+}
 
 struct Service {
     child: Child,
@@ -72,7 +227,7 @@ impl Service {
         let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         fs::create_dir_all(dir.path().join("ahk/lib")).unwrap();
         fs::create_dir_all(dir.path().join("ahk/runtime")).unwrap();
-        fs::create_dir_all(dir.path().join("routes/_cache")).unwrap();
+        fs::create_dir_all(dir.path().join("routes/_cache/initial")).unwrap();
         for name in ["JSON.ahk", "executor.ahk"] {
             fs::copy(
                 project.join("ahk/lib").join(name),
@@ -101,8 +256,8 @@ impl Service {
         .unwrap();
         fs::write(dir.path().join("config.json"), CONFIG).unwrap();
         fs::write(
-            dir.path().join("routes/_cache/Winner.json"),
-            r#"{"name":"Winner","target":{"process":"never-existing-ahk-test.exe"},"points":[{"id":1,"operations":[]},{"id":2,"operations":[]}]}"#,
+            dir.path().join("routes/_cache/initial/Winner.json"),
+            r#"{"format":"route/v2","name":"Winner","target":{"process":"never-existing-ahk-test.exe"},"points":[{"id":1,"operations":[]},{"id":2,"operations":[]}]}"#,
         )
         .unwrap();
         let paths = AppPaths::new(dir.path()).unwrap();

@@ -1,10 +1,16 @@
-//! route/v1 models and validated YAML/JSON conversion.
+//! 路线源模型与执行缓存转换。
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+mod compile;
+mod groups;
 mod validate;
-pub const FORMAT: &str = "route/v1";
+pub use groups::*;
+pub const FORMAT: &str = "route/v2";
+// 防止重复嵌套使有限的源文件展开成不可执行的巨大缓存。
+const MAX_GROUP_DEPTH: usize = 64;
+const MAX_EXPANDED_STEPS: usize = 100_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Target {
@@ -20,6 +26,8 @@ pub struct Route {
     pub name: String,
     pub note: String,
     pub target: Target,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<Variable>,
     pub points: Vec<Point>,
 }
 
@@ -42,6 +50,9 @@ pub enum OpKind {
     Wait,
     #[serde(rename = "drag_native")]
     DragNative,
+    #[serde(rename = "group_ref")]
+    GroupRef,
+    Group,
 }
 impl OpKind {
     pub const ALL: [Self; 7] = [
@@ -62,6 +73,8 @@ impl OpKind {
             Self::Drag => "drag",
             Self::Wait => "wait",
             Self::DragNative => "drag_native",
+            Self::GroupRef => "group_ref",
+            Self::Group => "group",
         }
     }
 }
@@ -88,6 +101,8 @@ impl Operation {
                 "from": anchor, "to": anchor, "speed": 2,
                 "pre_drag_distance": 16, "pre_drag_speed": 10, "pre_drag_delay": 80
             }),
+            OpKind::GroupRef => json!({"groupId":""}),
+            OpKind::Group => json!({"operations":[]}),
         };
         Self {
             kind,
@@ -132,10 +147,25 @@ impl Route {
             name: name.into(),
             note: String::new(),
             target: Target::default(),
+            variables: Vec::new(),
             points: Vec::new(),
         }
     }
     pub fn parse(source: &str) -> Result<Self> {
+        validate::route(&Self::parse_source(source)?)
+    }
+
+    /// 普通路线仅使用本地库；带快照的便携文件必须先经导入流程重映射依赖。
+    pub fn parse_local(source: &str) -> Result<Self> {
+        let raw = Self::parse_source(source)?;
+        ensure!(
+            raw.get("dependencies").is_none(),
+            "便携路线包请通过导入载入"
+        );
+        validate::route(&raw)
+    }
+
+    fn parse_source(source: &str) -> Result<Value> {
         ensure!(!source.trim().is_empty(), "路线文件为空");
         let source = source.trim_start_matches('\u{feff}');
         let raw: Value = yaml_serde::from_str(source).map_err(|error| {
@@ -145,7 +175,7 @@ impl Route {
                 .unwrap_or_default();
             anyhow::anyhow!("YAML 语法错误{line}: {error}")
         })?;
-        validate::route(&raw)
+        Ok(raw)
     }
     pub fn from_value(value: &Value) -> Result<Self> {
         validate::route(value)
@@ -155,14 +185,14 @@ impl Route {
         Ok(())
     }
     pub fn yaml(&self) -> Result<String> {
-        self.validate()?;
-        yaml_serde::to_string(self).context("生成 YAML 失败")
+        let route = validate::route(&serde_json::to_value(self)?)?;
+        yaml_serde::to_string(&route).context("生成 YAML 失败")
     }
     pub fn cache_json(&self) -> Result<String> {
-        self.validate()?;
-        // Normalize omitted defaults and zero jitter before producing the AHK cache.
-        let route = validate::route(&serde_json::to_value(self)?)?;
-        serde_json::to_string(&route).context("生成路线缓存失败")
+        self.cache_json_with(&SharedLibrary::default())
+    }
+    pub fn cache_json_with(&self, library: &SharedLibrary) -> Result<String> {
+        serde_json::to_string(&self.compile(library)?).context("生成路线缓存失败")
     }
     pub fn next_id(&self) -> u64 {
         self.points

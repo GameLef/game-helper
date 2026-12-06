@@ -13,6 +13,8 @@ use gpui_kit::component::{
 use gpui_kit::{
     Div, FontWeight, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
+#[path = "steps_view.rs"]
+mod steps_view;
 
 fn column() -> Div {
     div().flex().flex_col().min_w_0()
@@ -56,6 +58,8 @@ fn op_name(kind: OpKind) -> &'static str {
         OpKind::Drag => "拖动",
         OpKind::Wait => "等待",
         OpKind::DragNative => "原生拖动",
+        OpKind::Group => "独立动作组",
+        OpKind::GroupRef => "共享组引用",
     }
 }
 fn parameter_name(key: &str) -> &str {
@@ -83,8 +87,7 @@ fn parameter_name(key: &str) -> &str {
 // otherwise dismiss would steal focus from the newly inserted name input.
 fn enqueue_operation_add(
     manager: &gpui_kit::WeakEntity<Manager>,
-    kind: OpKind,
-    position: Option<usize>,
+    action: Action,
     epoch: u64,
     window: &mut Window,
     cx: &mut App,
@@ -97,7 +100,7 @@ fn enqueue_operation_add(
                 && !view.ui_closing
                 && view.confirmation.is_none()
             {
-                view.action(Action::AddOp(kind, position), window, cx);
+                view.action(action, window, cx);
             }
         });
     });
@@ -138,18 +141,29 @@ impl Manager {
             )
             .dropdown_menu(move |mut menu, _, popup_cx| {
                 let popup = popup_cx.weak_entity();
-                for kind in OpKind::ALL {
+                let mut actions: Vec<_> = OpKind::ALL
+                    .into_iter()
+                    .map(|kind| (kind.label(), op_name(kind), Action::AddOp(kind, position)))
+                    .collect();
+                actions.push((
+                    "group",
+                    "从动作组库选择…",
+                    Action::Step(StepAction::Choose(position)),
+                ));
+                for (id, name, action) in actions {
                     let button_manager = manager.clone();
                     let item_manager = manager.clone();
                     let popup = popup.clone();
+                    let button_action = action.clone();
                     menu = menu.item(
                         PopupMenuItem::element(move |_, _| {
                             let manager = button_manager.clone();
                             let popup = popup.clone();
-                            Button::new(format!("operation-add-{}", kind.label()))
-                                .accessibility_id(format!("operation-add-{}", kind.label()))
-                                .accessibility_label(op_name(kind))
-                                .label(op_name(kind))
+                            let action = button_action.clone();
+                            Button::new(format!("operation-add-{id}"))
+                                .accessibility_id(format!("operation-add-{id}"))
+                                .accessibility_label(name)
+                                .label(name)
                                 .ghost()
                                 .small()
                                 .h(px(28.))
@@ -161,13 +175,17 @@ impl Manager {
                                     let _ =
                                         popup.update(cx, |_, cx| cx.emit(gpui_kit::DismissEvent));
                                     enqueue_operation_add(
-                                        &manager, kind, position, epoch, window, cx,
+                                        &manager,
+                                        action.clone(),
+                                        epoch,
+                                        window,
+                                        cx,
                                     );
                                     cx.stop_propagation();
                                 })
                         })
                         .on_click(move |_, window, cx| {
-                            enqueue_operation_add(&item_manager, kind, position, epoch, window, cx);
+                            enqueue_operation_add(&item_manager, action.clone(), epoch, window, cx);
                         }),
                     );
                 }
@@ -941,7 +959,7 @@ impl Manager {
     ) -> Div {
         let name = operation.name.read(cx).value().to_string();
         let title = if name.trim().is_empty() {
-            op_name(operation.kind).to_owned()
+            self.step_title(&operation.descriptor)
         } else {
             name
         };
@@ -994,13 +1012,42 @@ impl Manager {
                                             })
                                             .child(title),
                                     )
-                                    .child(muted(op_name(operation.kind))),
+                                    .child(muted(self.step_status(&operation.descriptor))),
                             ),
                     )
                     .child(
                         row()
                             .gap_1()
                             .flex_wrap()
+                            .children(self.pack_selection_button(index, cx))
+                            .child(
+                                self.button(
+                                    ("step-enable", index),
+                                    if operation.descriptor.enabled() {
+                                        "禁用"
+                                    } else {
+                                        "启用"
+                                    },
+                                    Action::Step(StepAction::Toggle(index)),
+                                    false,
+                                    cx,
+                                )
+                                .small()
+                                .ghost()
+                                .accessibility_label(format!("切换动作 {} 启用状态", index + 1)),
+                            )
+                            .child(
+                                self.button(
+                                    ("step-copy", index),
+                                    "复制",
+                                    Action::Step(StepAction::Copy(index)),
+                                    false,
+                                    cx,
+                                )
+                                .small()
+                                .ghost()
+                                .accessibility_label(format!("复制动作 {}", index + 1)),
+                            )
                             .child(
                                 div()
                                     .id(format!("operation-expansion-{index}"))
@@ -1066,39 +1113,36 @@ impl Manager {
                 ),
             );
             let mut fields = row().items_start().flex_wrap().gap_3();
-            for (key, input) in &operation.fields {
-                let id = format!("operation-{index}-{key}");
-                let label = format!("动作 {} {}", index + 1, parameter_name(key));
-                let control = match input {
-                    OperationInput::Text(input, _) => Input::new(input)
-                        .accessibility_id(id)
-                        .aria_label(label)
-                        .disabled(self.controls_busy() || self.confirmation.is_some())
-                        .w_full()
-                        .into_any_element(),
-                    OperationInput::Choice(state) => div()
-                        .id(format!("operation-choice-{index}-{key}"))
-                        .role(gpui_kit::Role::Group)
-                        .accessibility_id(id.clone())
-                        .w_full()
-                        .child(
-                            Select::new(state)
-                                .id(id)
-                                .accessibility_label(label)
-                                .disabled(self.controls_busy() || self.confirmation.is_some())
-                                .w_full(),
-                        )
-                        .into_any_element(),
-                };
-                fields = fields.child(
-                    column()
-                        .gap_1()
-                        .flex_1()
-                        .min_w(px(150.))
-                        .max_w(px(340.))
-                        .child(muted(parameter_name(key).to_owned()))
-                        .child(control),
-                );
+            if matches!(operation.kind, OpKind::Group | OpKind::GroupRef) {
+                panel = panel.child(self.group_detail(index, &operation.descriptor, cx));
+                for param in self.group_parameters(&operation.descriptor) {
+                    let input = operation
+                        .fields
+                        .iter()
+                        .find(|(k, _)| k == &param.id)
+                        .map(|(_, v)| v);
+                    fields = fields.child(self.step_value_control(
+                        Some(index),
+                        Some(param.kind),
+                        &param.id,
+                        &param.name,
+                        input,
+                        Some(param.value.clone()),
+                        cx,
+                    ));
+                }
+            } else {
+                for (key, input) in &operation.fields {
+                    fields = fields.child(self.step_value_control(
+                        Some(index),
+                        self.step_field_kind(&operation.descriptor, key),
+                        key,
+                        parameter_name(key),
+                        Some(input),
+                        None,
+                        cx,
+                    ));
+                }
             }
             panel = panel.child(fields);
             if operation.kind == OpKind::DragNative {
@@ -1138,15 +1182,23 @@ impl Manager {
         panel
     }
 
-    fn point_inspector(&self, cx: &Context<Self>) -> impl IntoElement {
-        let Some(index) = self.selected else {
+    pub(super) fn definition_steps_panel(&self, cx: &Context<Self>) -> Div {
+        self.point_inspector(cx)
+    }
+    fn point_inspector(&self, cx: &Context<Self>) -> Div {
+        if self.selected.is_none() && self.steps.definition.is_none() {
             return column().size_full().bg(color(SURFACE)).child(empty(
                 "选择一个点位",
                 "在左侧新增或选择点位，在这里编辑名称、备注与动作。",
             ));
-        };
+        }
+        let index = self.selected.unwrap_or(0);
         let point_name = self.text("point_name", cx);
-        let title = if point_name.trim().is_empty() {
+        let title = if let Some(group) = self.context_groups().last() {
+            self.step_title(group)
+        } else if let Some(group) = &self.steps.definition {
+            format!("编辑共享组 · {}", group.name)
+        } else if point_name.trim().is_empty() {
             format!("第 {} 点", index + 1)
         } else {
             point_name
@@ -1160,6 +1212,7 @@ impl Manager {
             .flex_shrink_0()
             .border_b_1()
             .border_color(color(BORDER))
+            .children(self.step_context_toolbar(cx))
             .child(
                 row()
                     .gap_2()
@@ -1191,7 +1244,7 @@ impl Manager {
                                     .flex_shrink_0(),
                             ),
                     )
-                    .child(
+                    .children(self.steps.at_point_root().then(|| {
                         div()
                             .id("point-info-expansion")
                             .role(gpui_kit::Role::Group)
@@ -1211,8 +1264,8 @@ impl Manager {
                                 .small()
                                 .h(px(28.))
                                 .ghost(),
-                            ),
-                    )
+                            )
+                    }))
                     .child(
                         self.button(
                             "operation-toggle-all",
@@ -1236,7 +1289,18 @@ impl Manager {
                         "添加动作 ▾",
                         None,
                         cx,
-                    )),
+                    ))
+                    .child(
+                        self.button(
+                            "pack-steps",
+                            "打包为组",
+                            Action::Step(StepAction::PackStart),
+                            self.operation_fields.is_empty(),
+                            cx,
+                        )
+                        .small()
+                        .ghost(),
+                    ),
             );
         let mut list = column()
             .id("operation-list")
@@ -1254,7 +1318,7 @@ impl Manager {
                     view.finish_operation_drag(payload, window, cx);
                 },
             ));
-        if self.point_info_open {
+        if self.point_info_open && self.steps.at_point_root() {
             list = list.child(
                 column()
                     .gap_3()
@@ -1295,7 +1359,8 @@ impl Manager {
                     .role(gpui_kit::Role::Group)
                     .aria_label("动作编排工具栏")
                     .flex_shrink_0()
-                    .child(toolbar),
+                    .child(toolbar)
+                    .children(self.step_auxiliary_panel(cx)),
             )
             .child(list)
             .children(self.operation_move_dialog(cx))
@@ -1376,6 +1441,17 @@ impl Manager {
                             .ghost()
                             .small()
                             .h(px(28.)),
+                    )
+                    .child(
+                        self.button(
+                            "action-catalog",
+                            "动作组与变量",
+                            Action::Catalog(CatalogAction::Open(catalog::Section::Groups)),
+                            false,
+                            cx,
+                        )
+                        .small()
+                        .h(px(28.)),
                     )
                     .child(div().flex_1())
                     .child(
@@ -1804,12 +1880,19 @@ impl Manager {
         let show_library = self
             .library_open
             .unwrap_or(window.viewport_size().width >= px(1100.));
-        let work = if self.document.is_some() {
-            self.document_workspace(cx)
-        } else {
-            self.welcome(cx)
+        let work = || {
+            if self.document.is_some() {
+                self.document_workspace(cx)
+            } else {
+                self.welcome(cx)
+            }
         };
-        let body = if show_library {
+        let resource_editor = self.catalog_open() || self.definition_steps_open();
+        let body = if self.definition_steps_open() {
+            self.definition_steps_panel(cx).into_any_element()
+        } else if self.catalog_open() {
+            self.catalog_panel(cx).into_any_element()
+        } else if show_library {
             h_resizable("manager-panels")
                 .child(
                     resizable_panel()
@@ -1817,10 +1900,10 @@ impl Manager {
                         .size_range(px(215.)..px(390.))
                         .child(self.route_library(cx)),
                 )
-                .child(resizable_panel().child(work))
+                .child(resizable_panel().child(work()))
                 .into_any_element()
         } else {
-            work.into_any_element()
+            work().into_any_element()
         };
         let status: SharedString = if self.controls_busy() {
             "正在处理…".into()
@@ -1836,10 +1919,10 @@ impl Manager {
             .bg(color(CANVAS))
             .text_color(color(TEXT))
             .text_size(px(14.))
-            .child(self.service_header(cx))
+            .children((!resource_editor).then(|| self.service_header(cx)))
             .children(self.ui_persistence_warning(cx))
             .child(div().flex_1().min_h_0().min_w_0().child(body))
-            .child(self.execution_bar(cx))
+            .children((!resource_editor).then(|| self.execution_bar(cx)))
             .child(
                 row()
                     .id("manager-status")

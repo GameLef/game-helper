@@ -13,7 +13,7 @@ use std::{
 
 pub const FORMAT: &str = "manager-ui/v1";
 
-/// A point ID is not required to be unique in route/v1. Occurrence is zero-based
+/// A point ID is not required to be unique in route/v2. Occurrence is zero-based
 /// among points with this ID, rather than the point's absolute list position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PointUiKey {
@@ -157,7 +157,7 @@ fn canonical_value(value: &Value) -> Value {
 fn canonical_operation(operation: &Operation) -> Operation {
     let mut operation = operation.clone();
     let defaults = Operation::new(operation.kind, [0.5, 0.5]);
-    // These fields are optional in route/v1 and materialized by the form/parser.
+    // These fields are optional in route/v2 and materialized by the form/parser.
     // Required coordinates, keys and durations must not be invented here.
     for key in [
         "button",

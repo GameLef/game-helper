@@ -9,7 +9,7 @@ use game_helper_core::{
 use serde_json::{Value, json};
 use std::fs;
 
-const YAML: &str = "# preserve this comment\nformat: route/v1\nname: 中文路线\ntarget: {process: notepad.exe}\npoints: []\n";
+const YAML: &str = "# preserve this comment\nformat: route/v2\nname: 中文路线\ntarget: {process: notepad.exe}\npoints: []\n";
 fn fixture() -> (tempfile::TempDir, AppPaths, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join("ahk")).unwrap();
@@ -246,10 +246,10 @@ fn read_cursor_round_trips_written_state() {
 #[test]
 fn delete_route_removes_source_cache_and_binding_with_report() {
     let (_dir, paths, route) = fixture();
-    fs::create_dir_all(paths.cache()).unwrap();
+    fs::create_dir_all(paths.cache_path("中文 -6").unwrap().parent().unwrap()).unwrap();
     fs::write(
         paths.cache_path("中文 -6").unwrap(),
-        r#"{"format":"route/v1"}"#,
+        r#"{"format":"route/v2"}"#,
     )
     .unwrap();
     let config_path = paths.root.join("config.json");
@@ -326,7 +326,7 @@ fn list_routes_reports_single_broken_file_without_losing_the_rest() {
 #[test]
 fn import_requires_acknowledgement_then_saves_over_existing_with_backup() {
     let (_dir, paths, route) = fixture();
-    let incoming = "# incoming comment\nformat: route/v1\nname: 导入路线\ntarget: {process: notepad.exe}\npoints: []\n";
+    let incoming = "# incoming comment\nformat: route/v2\nname: 导入路线\ntarget: {process: notepad.exe}\npoints: []\n";
     // Existing target without acknowledgement must abort, untouched.
     assert!(RouteDocument::from_source(route.clone(), incoming, false).is_err());
     assert_eq!(fs::read_to_string(&route).unwrap(), YAML);

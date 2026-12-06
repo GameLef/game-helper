@@ -265,11 +265,12 @@ DAEMON_LoadAll() {
     DAEMON_StopKey := stopKey
     EXE_Log("DAEMON registered " DAEMON_Hotkeys.Count " route hotkey(s); stopAll=" stopKey)
     DAEMON_Routes.Clear()
-    cacheDir := DAEMON_BaseDir "\routes\_cache"
-    if DirExist(cacheDir) {
+    cacheDir := ""
+    try cacheDir := DAEMON_CacheDirectory()
+    if cacheDir != "" && DirExist(cacheDir) {
         loop files cacheDir "\*.json" {
             name := RegExReplace(A_LoopFileName, "i)\.json$")
-            DAEMON_LoadRoute(name, true)
+            DAEMON_LoadRoute(name)
         }
     }
     ; Capture is temporary: neither begin/end nor reload while capturing resets
@@ -283,20 +284,32 @@ DAEMON_LoadAll() {
     return true
 }
 
-DAEMON_LoadRoute(name, force := false) {
+DAEMON_CacheDirectory() {
+    library := DAEMON_BaseDir "\state\action-library.json"
+    revision := "initial"
+    if FileExist(library) {
+        published := JSON.parse(FileRead(library, "UTF-8"))
+        revision := published["revision"]
+        if published["format"] != "action-library/v2" || revision = "initial" || !RegExMatch(revision, "^[a-zA-Z0-9-]+$")
+            throw Error("共享库版本无效")
+    }
+    return DAEMON_BaseDir "\routes\_cache\" revision
+}
+
+DAEMON_LoadRoute(name) {
     if !DAEMON_ValidStem(name)
         return false
-    path := DAEMON_BaseDir "\routes\_cache\" name ".json"
-    if !FileExist(path)
-        return false
-    mtime := FileGetTime(path, "M")
-    if (!force && DAEMON_Routes.Has(name) && DAEMON_Routes[name].mtime = mtime)
-        return true
     try {
+        ; 每次触发读取已发布的快照，同一秒内连续保存也能立即生效。
+        path := DAEMON_CacheDirectory() "\" name ".json"
         data := JSON.parse(FileRead(path, "UTF-8"))
-        DAEMON_Routes[name] := { mtime: mtime, data: data }
+        if data["format"] != "route/v2" || !(data["points"] is Array)
+            throw Error("执行缓存不是 route/v2")
+        DAEMON_Routes[name] := { data: data }
         return true
     } catch as e {
+        if DAEMON_Routes.Has(name)
+            DAEMON_Routes.Delete(name)
         EXE_Log("DAEMON route parse failed: " name " -> " e.Message)
         return false
     }
@@ -314,7 +327,7 @@ DAEMON_OnHotkey(key, routeName, startAt, extra*) {
     Critical("Off")
     try {
         EXE_HotkeyTick := A_TickCount
-        if !DAEMON_LoadRoute(routeName) && !DAEMON_Routes.Has(routeName) {
+        if !DAEMON_LoadRoute(routeName) {
             EXE_Log("HOTKEY " key " ERROR: 路线未缓存 " routeName)
             ToolTip("game_helper: 路线未缓存 " routeName)
             SetTimer(() => ToolTip(), -2000)
@@ -474,7 +487,7 @@ DAEMON_OnCopyData(wParam, lParam, msg, hwnd) {
         routeName := req["route"]
         startAt := req.Has("startAt") ? Integer(req["startAt"]) : 1
         only := req.Has("only") ? Integer(req["only"]) : 0
-        if !DAEMON_LoadRoute(routeName) && !DAEMON_Routes.Has(routeName)
+        if !DAEMON_LoadRoute(routeName)
             return 0
         total := DAEMON_Routes[routeName].data["points"].Length
         if startAt < 1 || startAt > total || only < 0 || only > total
@@ -482,7 +495,7 @@ DAEMON_OnCopyData(wParam, lParam, msg, hwnd) {
         EXE_HotkeyTick := A_TickCount
         DAEMON_RunPending := true
         EXE_Log("MSG run " routeName " startAt=" startAt " only=" only)
-        SetTimer(DAEMON_DeferredRun.Bind(routeName, startAt, only), -1)
+        SetTimer(DAEMON_DeferredRun.Bind(DAEMON_Routes[routeName].data, startAt, only), -1)
         return 1
     } catch as e {
         EXE_Log("MSG run rejected: " e.Message)
@@ -490,11 +503,11 @@ DAEMON_OnCopyData(wParam, lParam, msg, hwnd) {
     }
 }
 
-DAEMON_DeferredRun(rn, s, o) {
+DAEMON_DeferredRun(data, s, o) {
     global DAEMON_RunPending
     try {
-        if !DAEMON_CaptureOwner && DAEMON_Routes.Has(rn)
-            EXE_RunRoute(DAEMON_Routes[rn].data, s, o)
+        if !DAEMON_CaptureOwner
+            EXE_RunRoute(data, s, o)
     } finally {
         DAEMON_RunPending := false
     }

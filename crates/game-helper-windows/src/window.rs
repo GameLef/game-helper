@@ -67,7 +67,7 @@ pub struct ClientArea {
     pub height: i32,
 }
 impl ClientArea {
-    /// Convert a screen point inside the client to route/v1 coordinates.
+    /// Convert a screen point inside the client to route/v2 coordinates.
     /// Degenerate extents and points outside the client are rejected.
     pub fn normalize_screen(&self, x: i32, y: i32) -> Option<(f64, f64)> {
         if self.width <= 1 || self.height <= 1 {

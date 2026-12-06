@@ -79,6 +79,9 @@ impl Manager {
 
     /// Uses committed operation descriptors, so invalid text never blocks disclosure.
     pub(super) fn remember_operation_state(&mut self) -> Result<()> {
+        if !self.steps.at_point_root() {
+            return Ok(());
+        }
         let Some(doc) = self.document.as_ref() else {
             return Ok(());
         };
@@ -454,7 +457,7 @@ impl Manager {
                     index <= point.operations.len(),
                     "插入位置已失效，请重新选择"
                 );
-                let operation = Operation::new(kind, point.action_position());
+                let operation = Operation::new(kind, self.step_anchor(&point.operations));
                 let state = staged_ui.fresh_operation(&operation)?;
                 point.operations.insert(index, operation);
                 states.insert(index, state);

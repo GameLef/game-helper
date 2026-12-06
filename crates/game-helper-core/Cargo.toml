@@ -3,7 +3,7 @@ name = "game-helper-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Route/v1 domain model, configuration and document storage"
+description = "Route/v2 domain model, configuration and document storage"
 
 [dependencies]
 anyhow = "1"

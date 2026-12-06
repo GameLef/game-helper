@@ -2,13 +2,13 @@ use game_helper_core::route::{OpKind, Operation, Point, Route};
 use serde_json::{Value, json};
 
 const VALID: &str = r#"
-format: route/v1
+format: route/v2
 name: 测试路线
 target: {process: notepad.exe, windowClass: "", title: ""}
 points:
   - id: 1
     name: 第一个点
-    pos: [0.5, 0.5]
+
     operations:
       - {type: click, pos: [0.9, 0.9], button: left, clicks: 2, jitter: 3}
       - {type: key, key: m}
@@ -19,7 +19,7 @@ points:
       - {type: drag_native, from: [0.3, 0.4], to: [0.7, 0.8], speed: 12, jitter: 2}
   - id: 2
     name: 第二个点
-    pos: [0.1, 0.9]
+
 "#;
 fn raw() -> Value {
     yaml_serde::from_str(VALID).unwrap()
@@ -46,7 +46,7 @@ fn load_valid() {
 fn json_defaults_and_jitter() {
     let cache: Value =
         serde_json::from_str(&Route::parse(VALID).unwrap().cache_json().unwrap()).unwrap();
-    assert_eq!(cache["format"], "route/v1");
+    assert_eq!(cache["format"], "route/v2");
     assert_eq!(cache["points"][0]["operations"][0]["jitter"], 3);
     assert_eq!(cache["points"][0]["operations"][1]["up"], false);
 }
@@ -111,7 +111,7 @@ fn structured_edit_reports_per_point_location() {
 }
 #[test]
 fn yaml_syntax_has_location() {
-    let error = Route::parse("format: route/v1\nname: [unclosed\npoints: []")
+    let error = Route::parse("format: route/v2\nname: [unclosed\npoints: []")
         .unwrap_err()
         .to_string();
     assert!(
@@ -238,27 +238,8 @@ fn spatial_actions_and_chinese_cache_survive_without_point_coordinates() {
     assert_eq!(value["points"][0]["operations"][4]["to"], json!([0.2, 0.2]));
 }
 #[test]
-fn legacy_point_coordinates_are_optional_ignored_and_not_generated() {
-    let legacy = Route::parse(VALID).unwrap();
-    let mut without = raw();
-    for point in without["points"].as_array_mut().unwrap() {
-        point.as_object_mut().unwrap().remove("pos");
-    }
-    assert_eq!(Route::from_value(&without).unwrap(), legacy);
-    // Obsolete point metadata must not affect action validation or execution.
-    without["points"][0]["pos"] = json!("obsolete");
-    assert_eq!(Route::from_value(&without).unwrap(), legacy);
-    let yaml: Value = yaml_serde::from_str(&legacy.yaml().unwrap()).unwrap();
-    assert!(
-        yaml["points"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|p| p.get("pos").is_none())
-    );
-    assert_eq!(Route::from_value(&yaml).unwrap(), legacy);
-    let decoded: Route = serde_json::from_str(&legacy.cache_json().unwrap()).unwrap();
-    assert_eq!(decoded, legacy);
+fn old_format_is_rejected() {
+    rejected(|v| v["format"] = json!("route/v1"), "route/v2");
 }
 #[test]
 fn new_actions_use_existing_spatial_coordinates_or_window_center() {
@@ -330,7 +311,7 @@ fn drag_native_constructor_and_omitted_defaults() {
 }
 
 #[test]
-fn drag_native_predrag_defaults_normalize_legacy_in_memory_operations() {
+fn drag_native_predrag_defaults_normalize_in_memory_operations() {
     let mut route = Route::parse(VALID).unwrap();
     for field in ["pre_drag_distance", "pre_drag_speed", "pre_drag_delay"] {
         route.points[0].operations[6].params.remove(field);
@@ -519,7 +500,7 @@ fn malformed_structures_rejected_and_list_order_retained() {
 }
 
 #[test]
-fn operation_names_default_empty_for_new_and_legacy_actions() {
+fn operation_names_default_empty_for_unnamed_actions() {
     for kind in OpKind::ALL {
         let operation = Operation::new(kind, [0.25, 0.75]);
         assert!(operation.name.is_empty());
@@ -529,7 +510,7 @@ fn operation_names_default_empty_for_new_and_legacy_actions() {
         assert_eq!(decoded, operation);
     }
 
-    let legacy = Route::parse(VALID).unwrap();
+    let unnamed = Route::parse(VALID).unwrap();
     let mut explicit_empty = raw();
     for operation in explicit_empty["points"][0]["operations"]
         .as_array_mut()
@@ -537,15 +518,15 @@ fn operation_names_default_empty_for_new_and_legacy_actions() {
     {
         operation["name"] = json!("");
     }
-    assert_eq!(Route::from_value(&explicit_empty).unwrap(), legacy);
-    for source in [legacy.yaml().unwrap(), legacy.cache_json().unwrap()] {
+    assert_eq!(Route::from_value(&explicit_empty).unwrap(), unnamed);
+    for source in [unnamed.yaml().unwrap(), unnamed.cache_json().unwrap()] {
         let value: Value = yaml_serde::from_str(&source).unwrap();
         for operation in value["points"][0]["operations"].as_array().unwrap() {
             assert!(operation.get("name").is_none());
         }
     }
     assert!(
-        legacy.points[0]
+        unnamed.points[0]
             .operations
             .iter()
             .all(|operation| operation.name.is_empty())
@@ -576,7 +557,7 @@ fn names_and_parameters_round_trip_for_all_action_kinds() {
     }
     let route = Route::from_value(&value).unwrap();
     route.validate().unwrap();
-    assert_eq!(route.format, "route/v1");
+    assert_eq!(route.format, "route/v2");
     for (index, operation) in route.points[0].operations.iter().enumerate() {
         assert_eq!(operation.kind, OpKind::ALL[index]);
         assert_eq!(operation.name, names[index]);
@@ -591,7 +572,7 @@ fn names_and_parameters_round_trip_for_all_action_kinds() {
     assert_eq!(Route::parse(&yaml).unwrap(), route);
     let cache = route.cache_json().unwrap();
     let cache_value: Value = serde_json::from_str(&cache).unwrap();
-    assert_eq!(cache_value["format"], "route/v1");
+    assert_eq!(cache_value["format"], "route/v2");
     for (index, name) in names.into_iter().enumerate() {
         let operation = &cache_value["points"][0]["operations"][index];
         if name.is_empty() {
@@ -661,4 +642,28 @@ fn action_names_survive_normalization_while_unknown_fields_are_filtered() {
             baseline.points[0].operations[index].params
         );
     }
+}
+
+#[test]
+fn portable_dependencies_require_the_import_entry_point() {
+    let mut value = raw();
+    let local = yaml_serde::to_string(&value).unwrap();
+    assert_eq!(
+        Route::parse_local(&local).unwrap(),
+        Route::parse(&local).unwrap()
+    );
+    value["dependencies"] = json!({"variables":[],"groups":[]});
+    let portable = yaml_serde::to_string(&value).unwrap();
+    assert!(Route::parse(&portable).is_ok());
+    assert!(
+        Route::parse_local(&portable)
+            .unwrap_err()
+            .to_string()
+            .contains("便携路线包请通过导入载入")
+    );
+    let bad = "format: route/v2\npoints: [unfinished";
+    assert_eq!(
+        Route::parse_local(bad).unwrap_err().to_string(),
+        Route::parse(bad).unwrap_err().to_string()
+    );
 }

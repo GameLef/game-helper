@@ -86,17 +86,18 @@ impl Manager {
     }
 
     pub(super) fn operation_child_offset(&self) -> usize {
-        usize::from(self.point_info_open)
+        usize::from(self.point_info_open && self.steps.at_point_root())
     }
 
     fn operation_drag_valid(&self, payload: &OperationDragPayload) -> bool {
         self.operation_interaction_available()
             && self.drag_epoch == payload.epoch
-            && self.selected == Some(payload.point)
-            && self
-                .document
-                .as_ref()
-                .is_some_and(|doc| doc.path == payload.path && doc.mode() == EditMode::Form)
+            && self.selected.unwrap_or(usize::MAX) == payload.point
+            && (self.definition_steps_open()
+                || self
+                    .document
+                    .as_ref()
+                    .is_some_and(|doc| doc.path == payload.path && doc.mode() == EditMode::Form))
             && self
                 .operation_fields
                 .iter()

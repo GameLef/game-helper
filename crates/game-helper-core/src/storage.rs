@@ -1,4 +1,5 @@
 //! Explicit saves with optimistic conflict detection and same-directory replacement.
+use crate::library_store::SharedLibraryFile;
 use crate::{config::Config, route::Route};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -31,6 +32,9 @@ impl AppPaths {
     pub fn cache(&self) -> PathBuf {
         self.routes().join("_cache")
     }
+    pub fn library_path(&self) -> PathBuf {
+        self.root.join("state/action-library.json")
+    }
     pub fn config(&self) -> PathBuf {
         self.root.join("config.json")
     }
@@ -52,8 +56,12 @@ impl AppPaths {
         Ok(self.routes().join(format!("{stem}.yaml")))
     }
     pub fn cache_path(&self, stem: &str) -> Result<PathBuf> {
+        let library = SharedLibraryFile::open(self)?;
+        self.cache_in_revision(library.revision(), stem)
+    }
+    pub(crate) fn cache_in_revision(&self, revision: &str, stem: &str) -> Result<PathBuf> {
         validate_stem(stem)?;
-        Ok(self.cache().join(format!("{stem}.json")))
+        Ok(self.cache().join(revision).join(format!("{stem}.json")))
     }
 }
 
@@ -284,7 +292,7 @@ pub fn list_routes(paths: &AppPaths) -> Result<Vec<RouteEntry>> {
             .into_owned();
         let result = fs::read_to_string(&path)
             .context("读取路线失败")
-            .and_then(|s| Route::parse(&s));
+            .and_then(|s| Route::parse_local(&s));
         let (name, points, error) = match result {
             Ok(route) => (route.name, route.points.len(), None),
             Err(error) => (format!("{stem}（无效）"), 0, Some(format!("{error:#}"))),
@@ -302,9 +310,15 @@ pub fn list_routes(paths: &AppPaths) -> Result<Vec<RouteEntry>> {
 }
 
 pub fn cache_route(paths: &AppPaths, stem: &str, route: &Route) -> Result<PathBuf> {
-    let path = paths.cache_path(stem)?;
-    let bytes = route.cache_json()?;
+    let _guard = crate::library_store::write_guard()?;
+    cache_route_unlocked(paths, stem, route)
+}
+pub(crate) fn cache_route_unlocked(paths: &AppPaths, stem: &str, route: &Route) -> Result<PathBuf> {
+    let library = SharedLibraryFile::open(paths)?;
+    let path = paths.cache_in_revision(library.revision(), stem)?;
+    let bytes = library.cache_bytes(route)?;
     save_atomic(&path, &DiskSnapshot::read(&path)?, bytes.as_bytes(), false)?;
+    library.ensure_current(paths)?;
     Ok(path)
 }
 
@@ -337,26 +351,15 @@ impl std::fmt::Display for DeletionReport {
     }
 }
 
-/// Delete one route: source YAML, executable cache, then config binding.
-///
-/// `expected` must be the snapshot the UI saw when it asked for deletion; an
-/// external modification since then aborts before anything is removed. The
-/// caller passes the UI's authoritative path — busy/running checks live there.
-/// The stem is derived from `path` so cache/binding cleanup can never target a
-/// different route than the deleted file.
-///
-/// Safety rails: the path must be the canonical `<root>/routes/<stem>.yaml`
-/// (stopping same-stem `.yml` siblings and any path outside `routes/` from
-/// being touched), and the original bytes are backed up to `routes/.backups`
-/// before removal. Steps run in the order source → cache → binding, stopping
-/// at the first failure; everything already done is reported in the returned
-/// error alongside the failure, never silently.
+/// 核对用户确认时的原文、备份，再撤下执行缓存、删除路线并解除快捷键。
+/// 带同名兄弟文件的路线不能共用执行缓存；外部修改始终需重新确认。
 pub fn delete_route(
     paths: &AppPaths,
     config: &mut ConfigFile,
     path: &Path,
     expected: &DiskSnapshot,
 ) -> Result<()> {
+    let _guard = crate::library_store::write_guard()?;
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -384,9 +387,8 @@ pub fn delete_route(
     );
     let mut report = DeletionReport::default();
     let original = expected.0.clone();
-    // 1. Source file first: if this fails, nothing was touched.
+    // 备份失败时保持所有文件和绑定原样。
     if let Some(bytes) = original.as_ref() {
-        // A backup before deletion is the only recovery path left afterwards.
         if let Err(error) = backup_original(
             path.parent().context("路线路径缺少父目录")?,
             &format!("{stem}.yaml"),
@@ -400,29 +402,32 @@ pub fn delete_route(
         }
         report.backup_path = Some(path.parent().unwrap().join(".backups"));
     }
+    let cache = paths.cache_path(&stem)?;
+    let old_cache = DiskSnapshot::read(&cache).context("无法读取执行缓存，未删除路线")?;
+    if old_cache.0.is_some() {
+        fs::remove_file(&cache).context("无法撤下执行缓存，未删除路线")?;
+    }
+    report.cache_deleted = true;
+    ensure!(
+        expected.unchanged(path)?,
+        "路线已被其他程序修改，删除已取消；请重新加载并生成缓存"
+    );
     match fs::remove_file(path) {
         Ok(()) => report.source_deleted = true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => report.source_deleted = true,
         Err(error) => {
-            report
-                .errors
-                .push(format!("删除路线文件失败（未动缓存与绑定）: {error}"));
+            report.errors.push(format!("删除路线文件失败：{error}"));
+            if expected.unchanged(path)?
+                && let Some(bytes) = old_cache.0
+            {
+                match save_atomic(&cache, &DiskSnapshot(None), &bytes, false) {
+                    Ok(_) => report.cache_deleted = false,
+                    Err(restore) => report.errors.push(format!("恢复执行缓存失败：{restore:#}")),
+                }
+            }
             return Err(anyhow::anyhow!("{report:#}").context("删除路线未完成"));
         }
     }
-    // 2. Cache: tolerate a missing cache, report a real failure but continue
-    //    to unbinding — a leftover cache alone would resurrect the route for
-    //    the daemon only until reload, while a leftover binding persists.
-    let cache = paths.cache_path(&stem)?;
-    match fs::remove_file(&cache) {
-        Ok(()) => report.cache_deleted = true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => report.cache_deleted = true,
-        Err(error) => report.errors.push(format!(
-            "删除执行缓存失败（路线文件已删）: {}：{error}",
-            cache.display()
-        )),
-    }
-    // 3. Binding removal is an explicit config save; a failure here is real.
     if let Err(error) = config
         .value
         .set_binding(&stem, "", 1)
@@ -433,9 +438,5 @@ pub fn delete_route(
             .push(format!("源文件已删除，但解绑配置保存失败：{error:#}"));
         return Err(anyhow::anyhow!("{report:#}").context("删除路线部分完成"));
     }
-    report.binding_removed = true;
-    if report.errors.is_empty() {
-        return Ok(());
-    }
-    Err(anyhow::anyhow!("{report:#}").context("路线已删除，但部分清理未完成"))
+    Ok(())
 }

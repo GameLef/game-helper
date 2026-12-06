@@ -79,7 +79,7 @@ impl NativeProbe {
             EditorState::new(window, cx)
                 .language("yaml")
                 .line_number(true)
-                .default_value("format: route/v1\nname: 原生界面验证\npoints: []\n")
+                .default_value("format: route/v2\nname: 原生界面验证\npoints: []\n")
         });
         let names = (1..=2)
             .map(|i| cx.new(|cx| InputState::new(window, cx).default_value(format!("示例点 {i}"))))

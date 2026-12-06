@@ -29,7 +29,20 @@ EXE_Setup(baseDir) {
 EXE_Log(msg) {
     if (EXE_LogFile = "")
         return
-    FileAppend(FormatTime(A_Now, "yyyy-MM-dd HH:mm:ss") " | " msg "`n", EXE_LogFile, "UTF-8")
+    line := FormatTime(A_Now, "yyyy-MM-dd HH:mm:ss") " | " msg "`n"
+    ; 查看日志时的短暂文件占用不应中断已经开始的输入或改变单步游标。
+    try {
+        FileAppend(line, EXE_LogFile, "UTF-8")
+    } catch OSError as e {
+        if e.Number = 32 {
+            Sleep(5)
+            try {
+                FileAppend(line, EXE_LogFile, "UTF-8")
+                return
+            }
+        }
+        OutputDebug(line)
+    }
 }
 
 ; ---------- 可中断等待：急停时提前返回 ----------
@@ -108,6 +121,11 @@ EXE_RunRoute(route, startAt := 1, only := 0) {
     try {
         target := route["target"]
         name := EXE_GetStr(route, "name")
+        ; 全禁用的点位作为空步骤完成，保留前台窗口与单步游标语义。
+        if only > 0 && route["points"][only]["operations"].Length = 0 {
+            EXE_Log("POINT #" only " 无启用动作")
+            return true
+        }
         hwnd := EXE_FindTargetWindow(target)
         if (!hwnd) {
             EXE_Log("ERROR: 找不到目标窗口 route=" name)
