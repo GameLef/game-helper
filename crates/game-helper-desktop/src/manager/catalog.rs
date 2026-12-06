@@ -1,7 +1,7 @@
 //! 全局变量、路线变量以及共享动作组的定义编辑器。
 use super::*;
 use crate::workspace_theme::*;
-use game_helper_core::route::{ActionGroup, Variable, VariableKind, new_id};
+use game_helper_core::route::{ActionGroup, RouteReference, Variable, VariableKind, new_id};
 use gpui_kit::component::{
     IndexPath, Selectable, Sizable, button::ButtonVariants, input::Input, select::Select,
     tooltip::Tooltip,
@@ -29,6 +29,11 @@ pub(super) enum CatalogAction {
     Toggle(String),
     Copy(String),
     Steps(String),
+    Delete {
+        section: Section,
+        id: String,
+        confirmed: bool,
+    },
 }
 
 pub(super) struct Catalog {
@@ -247,6 +252,129 @@ impl Manager {
         }
     }
 
+    fn catalog_variable(&self, section: &Section, id: &str) -> Result<&Variable> {
+        self.catalog_variables(section)?
+            .iter()
+            .find(|v| v.id == id)
+            .context("变量或组参数已不存在")
+    }
+
+    fn delete_catalog_item(
+        &mut self,
+        section: Section,
+        id: String,
+        confirmed: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        ensure!(
+            self.catalog.section.as_ref() == Some(&section),
+            "请返回对应列表后重试"
+        );
+        if confirmed {
+            self.focus_catalog_back(w, cx);
+        }
+        let (kind, detail, reference) = match &section {
+            Section::Groups => (
+                "动作组",
+                "组内步骤和参数将一并删除。",
+                RouteReference::SharedGroup(&id),
+            ),
+            Section::Global => ("全局变量", "", RouteReference::GlobalVariable(&id)),
+            Section::Route => (
+                "路线变量",
+                "删除将在保存路线后生效。",
+                RouteReference::RouteVariable(&id),
+            ),
+            Section::Parameters(group) => (
+                "组参数",
+                "",
+                RouteReference::SharedGroupArgument {
+                    group,
+                    parameter: &id,
+                },
+            ),
+        };
+        let name = if section == Section::Groups {
+            self.catalog_group(&id)?.name.clone()
+        } else {
+            self.catalog_variable(&section, &id)?.name.clone()
+        };
+        if !confirmed {
+            self.confirmation = Some(Confirmation {
+                message: format!("删除{kind}「{name}」？{detail}若该条目仍被引用，请先解除引用。")
+                    .into(),
+                choices: vec![
+                    (
+                        "确认删除",
+                        Action::Catalog(CatalogAction::Delete {
+                            section,
+                            id,
+                            confirmed: true,
+                        }),
+                    ),
+                    ("取消", Action::Cancel),
+                ],
+            });
+            return Ok(());
+        }
+
+        if let Some(doc) = self
+            .document
+            .as_ref()
+            .filter(|doc| doc.dirty() || section == Section::Route)
+        {
+            // Form drafts may not have a target yet. Inspect their model without compiling.
+            let source_route;
+            let route = if doc.mode() == EditMode::Source {
+                source_route = game_helper_core::route::Route::parse_local(doc.source())
+                    .context("无法检查当前 YAML 草稿中的引用，请先修复或放弃修改")?;
+                &source_route
+            } else {
+                doc.route()
+            };
+            if let Some(point) = route.first_reference(reference) {
+                anyhow::bail!(
+                    "无法删除{kind}「{name}」：当前路线「{}」的点位 #{}「{}」仍在使用它，请先解除引用",
+                    route.name,
+                    point.id,
+                    point.name
+                );
+            }
+        }
+
+        if section == Section::Route {
+            self.document
+                .as_mut()
+                .context("请选择路线")?
+                .edit(|route| route.variables.retain(|var| var.id != id))?;
+            self.status = format!("已删除路线变量「{name}」，保存路线后生效").into();
+            return Ok(());
+        }
+        let deleting_group = section == Section::Groups;
+        let mut next = self.library.value.clone();
+        match section {
+            Section::Groups => next.groups.retain(|group| group.id != id),
+            Section::Global => next.variables.retain(|var| var.id != id),
+            Section::Parameters(group) => next
+                .groups
+                .iter_mut()
+                .find(|g| g.id == group)
+                .context("动作组已不存在")?
+                .parameters
+                .retain(|parameter| parameter.id != id),
+            Section::Route => unreachable!(),
+        }
+        self.publish_library(next, w, cx, move |view, w, cx| {
+            if deleting_group && view.ui_state.groups.remove(&id).is_some() {
+                view.ui_changed();
+            }
+            view.status = format!("已删除{kind}「{name}」").into();
+            view.focus_catalog_back(w, cx);
+            Ok(())
+        })
+    }
+
     pub(super) fn perform_catalog(
         &mut self,
         action: CatalogAction,
@@ -296,11 +424,7 @@ impl Manager {
                         Value::Null,
                     ),
                     Some(id) => {
-                        let var = self
-                            .catalog_variables(&section)?
-                            .iter()
-                            .find(|v| v.id == *id)
-                            .context("变量已不存在")?;
+                        let var = self.catalog_variable(&section, id)?;
                         (var.name.clone(), var.kind, var.value.clone())
                     }
                     None => (
@@ -434,6 +558,13 @@ impl Manager {
             }
             CatalogAction::Steps(id) => {
                 self.open_definition_steps(id, w, cx)?;
+            }
+            CatalogAction::Delete {
+                section,
+                id,
+                confirmed,
+            } => {
+                self.delete_catalog_item(section, id, confirmed, w, cx)?;
             }
         }
         Ok(())
@@ -589,7 +720,7 @@ impl Manager {
             let rows = if group {
                 self.catalog_group_rows(cx)
             } else {
-                self.catalog_variable_rows(variables.unwrap_or_default(), cx)
+                self.catalog_variable_rows(section, variables.unwrap_or_default(), cx)
             };
             let unit = if group {
                 "个动作组"
@@ -673,6 +804,27 @@ impl Manager {
         self.button(id.clone(), label, Action::Catalog(action), false, cx)
             .accessibility_id(id)
             .small()
+    }
+
+    fn catalog_delete_button(
+        &self,
+        control_id: String,
+        section: &Section,
+        item_id: &str,
+        cx: &Context<Self>,
+    ) -> Button {
+        self.catalog_button(
+            control_id,
+            "删除",
+            CatalogAction::Delete {
+                section: section.clone(),
+                id: item_id.to_owned(),
+                confirmed: false,
+            },
+            cx,
+        )
+        .ghost()
+        .text_color(color(DANGER))
     }
 
     fn catalog_form(&self, section: &Section, cx: &Context<Self>) -> Div {
@@ -859,13 +1011,24 @@ impl Manager {
                                     cx,
                                 )
                                 .ghost(),
-                            ),
+                            )
+                            .child(self.catalog_delete_button(
+                                format!("group-delete-{i}"),
+                                &Section::Groups,
+                                id,
+                                cx,
+                            )),
                     )
             })
             .collect()
     }
 
-    fn catalog_variable_rows(&self, variables: &[Variable], cx: &Context<Self>) -> Vec<Div> {
+    fn catalog_variable_rows(
+        &self,
+        section: &Section,
+        variables: &[Variable],
+        cx: &Context<Self>,
+    ) -> Vec<Div> {
         variables
             .iter()
             .enumerate()
@@ -904,13 +1067,25 @@ impl Manager {
                             ),
                     )
                     .child(
-                        self.catalog_button(
-                            format!("var-edit-{i}"),
-                            "编辑",
-                            CatalogAction::Edit(Some(variable.id.clone())),
-                            cx,
-                        )
-                        .ghost(),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                self.catalog_button(
+                                    format!("var-edit-{i}"),
+                                    "编辑",
+                                    CatalogAction::Edit(Some(variable.id.clone())),
+                                    cx,
+                                )
+                                .ghost(),
+                            )
+                            .child(self.catalog_delete_button(
+                                format!("var-delete-{i}"),
+                                section,
+                                &variable.id,
+                                cx,
+                            )),
                     )
             })
             .collect()
@@ -928,15 +1103,19 @@ fn catalog_field(label: &'static str, control: impl IntoElement) -> Div {
 }
 
 fn catalog_row() -> Div {
-    div()
-        .flex()
+    catalog_card()
         .items_center()
         .flex_wrap()
         .gap_3()
-        .flex_shrink_0()
-        .w_full()
         .px_4()
         .py_2()
+}
+
+pub(super) fn catalog_card() -> Div {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .w_full()
         .rounded(px(6.))
         .bg(color(SURFACE))
         .border_1()

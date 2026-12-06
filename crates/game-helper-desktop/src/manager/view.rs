@@ -957,6 +957,7 @@ impl Manager {
         operation: &OperationFields,
         cx: &Context<Self>,
     ) -> Div {
+        let editing_group = !self.steps.at_point_root();
         let name = operation.name.read(cx).value().to_string();
         let title = if name.trim().is_empty() {
             self.step_title(&operation.descriptor)
@@ -969,143 +970,155 @@ impl Manager {
             title,
             op_name(operation.kind)
         );
-        let mut panel = column()
-            .relative()
-            .gap_3()
-            .py_3()
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(color(BORDER))
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        row()
-                            .flex_1()
-                            .min_w(px(150.))
-                            .gap_2()
-                            .child(self.operation_drag_handle(index, operation, cx))
-                            .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .font_family("Bahnschrift")
-                                    .text_color(color(EMPHASIS))
-                                    .child(format!("{:02}", index + 1)),
-                            )
-                            .child(
-                                column()
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .id(format!("operation-summary-{index}"))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .whitespace_nowrap()
-                                            .tooltip(move |w, cx| {
-                                                gpui_kit::component::tooltip::Tooltip::new(
-                                                    tooltip.clone(),
-                                                )
-                                                .build(w, cx)
-                                            })
-                                            .child(title),
-                                    )
-                                    .child(muted(self.step_status(&operation.descriptor))),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .gap_1()
-                            .flex_wrap()
-                            .children(self.pack_selection_button(index, cx))
-                            .child(
-                                self.button(
-                                    ("step-enable", index),
-                                    if operation.descriptor.enabled() {
-                                        "禁用"
-                                    } else {
-                                        "启用"
-                                    },
-                                    Action::Step(StepAction::Toggle(index)),
-                                    false,
-                                    cx,
+        let mut panel = if self.definition_steps_open() {
+            catalog::catalog_card().flex_col().min_w_0().px_4().py_3()
+        } else {
+            column()
+                .flex_shrink_0()
+                .py_3()
+                .border_b_1()
+                .border_color(color(BORDER))
+        }
+        .relative()
+        .gap_3()
+        .child(
+            row()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w(px(150.))
+                        .gap_2()
+                        .child(self.operation_drag_handle(index, operation, cx))
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .font_family("Bahnschrift")
+                                .text_color(color(EMPHASIS))
+                                .child(format!("{:02}", index + 1)),
+                        )
+                        .child(
+                            column()
+                                .flex_1()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .id(format!("operation-summary-{index}"))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .tooltip(move |w, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                tooltip.clone(),
+                                            )
+                                            .build(w, cx)
+                                        })
+                                        .child(title),
                                 )
-                                .small()
-                                .ghost()
-                                .accessibility_label(format!("切换动作 {} 启用状态", index + 1)),
-                            )
-                            .child(
-                                self.button(
-                                    ("step-copy", index),
-                                    "复制",
-                                    Action::Step(StepAction::Copy(index)),
-                                    false,
-                                    cx,
-                                )
-                                .small()
-                                .ghost()
-                                .accessibility_label(format!("复制动作 {}", index + 1)),
-                            )
-                            .child(
-                                div()
-                                    .id(format!("operation-expansion-{index}"))
-                                    .role(gpui_kit::Role::Group)
-                                    .aria_label(format!("动作 {} 参数", index + 1))
-                                    .aria_expanded(operation.expanded)
-                                    .child(
-                                        self.button(
-                                            ("op-toggle", index),
-                                            if operation.expanded {
-                                                "收起"
-                                            } else {
-                                                "展开"
-                                            },
-                                            Action::ToggleOp(index),
-                                            false,
-                                            cx,
-                                        )
-                                        .accessibility_id(format!("operation-toggle-{index}"))
-                                        .accessibility_label(format!(
-                                            "{}动作 {}",
-                                            if operation.expanded {
-                                                "收起"
-                                            } else {
-                                                "展开"
-                                            },
-                                            index + 1
-                                        ))
-                                        .track_focus(&operation.toggle_focus)
-                                        .ghost()
-                                        .small(),
-                                    ),
-                            )
-                            .child(self.operation_add_menu(
-                                format!("operation-insert-{index}"),
-                                "在下方添加 ▾",
-                                Some(index + 1),
+                                .child(muted(self.step_status(&operation.descriptor))),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap_1()
+                        .flex_wrap()
+                        .children(self.pack_selection_button(index, cx))
+                        .children((!editing_group).then(|| {
+                            self.button(
+                                ("step-enable", index),
+                                if operation.descriptor.enabled() {
+                                    "禁用"
+                                } else {
+                                    "启用"
+                                },
+                                Action::Step(StepAction::Toggle(index)),
+                                false,
                                 cx,
-                            ))
-                            .child(
-                                self.button(
-                                    ("op-delete", index),
-                                    "删除",
-                                    Action::RemoveOp(index),
-                                    false,
-                                    cx,
-                                )
-                                .ghost()
-                                .small()
-                                .text_color(color(DANGER))
-                                .accessibility_label(format!("删除动作 {}", index + 1)),
-                            ),
-                    ),
-            );
+                            )
+                            .small()
+                            .ghost()
+                            .accessibility_label(format!("切换动作 {} 启用状态", index + 1))
+                        }))
+                        .children((!editing_group).then(|| {
+                            self.button(
+                                ("step-copy", index),
+                                "复制",
+                                Action::Step(StepAction::Copy(index)),
+                                false,
+                                cx,
+                            )
+                            .small()
+                            .ghost()
+                            .accessibility_label(format!("复制动作 {}", index + 1))
+                        }))
+                        .child(
+                            div()
+                                .id(format!("operation-expansion-{index}"))
+                                .role(gpui_kit::Role::Group)
+                                .aria_label(format!("动作 {} 参数", index + 1))
+                                .aria_expanded(operation.expanded)
+                                .child(
+                                    self.button(
+                                        ("op-toggle", index),
+                                        if operation.expanded {
+                                            "收起"
+                                        } else {
+                                            "展开"
+                                        },
+                                        Action::ToggleOp(index),
+                                        false,
+                                        cx,
+                                    )
+                                    .accessibility_id(format!("operation-toggle-{index}"))
+                                    .accessibility_label(format!(
+                                        "{}动作 {}",
+                                        if operation.expanded {
+                                            "收起"
+                                        } else {
+                                            "展开"
+                                        },
+                                        index + 1
+                                    ))
+                                    .track_focus(&operation.toggle_focus)
+                                    .ghost()
+                                    .small(),
+                                ),
+                        )
+                        .child(self.operation_add_menu(
+                            format!("operation-insert-{index}"),
+                            "在下方添加 ▾",
+                            Some(index + 1),
+                            cx,
+                        ))
+                        .children((!editing_group).then(|| {
+                            self.button(
+                                ("op-delete", index),
+                                "删除",
+                                Action::RemoveOp(index),
+                                false,
+                                cx,
+                            )
+                            .ghost()
+                            .small()
+                            .text_color(color(DANGER))
+                            .accessibility_label(format!("删除动作 {}", index + 1))
+                        }))
+                        .children(
+                            editing_group.then(|| self.group_step_menu(index, operation, cx)),
+                        ),
+                ),
+        );
         if operation.expanded {
             let mut details = column().gap_3();
-            if self.definition_steps_open() {
-                details = details.p_3().rounded(px(6.)).bg(color(CANVAS));
+            if editing_group {
+                details = details
+                    .p_3()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(color(BORDER))
+                    .bg(color(CANVAS));
             }
             details = details.child(
                 column().gap_1().child(muted("动作名称（可选）")).child(
@@ -1198,11 +1211,13 @@ impl Manager {
             ));
         }
         let index = self.selected.unwrap_or(0);
+        let editing_group = !self.steps.at_point_root();
+        let library_steps = self.definition_steps_open();
         let point_name = self.text("point_name", cx);
         let title = if let Some(group) = self.context_groups().last() {
             self.step_title(group)
         } else if let Some(group) = &self.steps.definition {
-            format!("编辑共享组 · {}", group.name)
+            group.name.clone()
         } else if point_name.trim().is_empty() {
             format!("第 {} 点", index + 1)
         } else {
@@ -1210,119 +1225,154 @@ impl Manager {
         };
         let title_tooltip = title.clone();
         let any_expanded = self.operation_fields.iter().any(|op| op.expanded);
-        let toolbar = column()
-            .gap(px(3.))
-            .px_4()
-            .py_1()
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(color(BORDER))
-            .children(self.step_context_toolbar(cx))
-            .child(
-                row()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        row()
-                            .flex_1()
-                            .min_w(px(110.))
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("point-context-name")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .tooltip(move |w, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(
-                                            title_tooltip.clone(),
-                                        )
-                                        .build(w, cx)
-                                    })
-                                    .child(title),
-                            )
-                            .child(
-                                muted(format!("{} 个动作", self.operation_fields.len()))
-                                    .flex_shrink_0(),
-                            ),
-                    )
-                    .children(self.steps.at_point_root().then(|| {
-                        div()
-                            .id("point-info-expansion")
-                            .role(gpui_kit::Role::Group)
-                            .aria_label("点位基础信息")
-                            .aria_expanded(self.point_info_open)
-                            .child(
-                                self.button(
-                                    "point-info-toggle",
-                                    "点位信息",
-                                    Action::TogglePointInfo,
-                                    false,
-                                    cx,
-                                )
-                                .accessibility_id("point-info-toggle")
-                                .track_focus(&self.point_info_focus)
-                                .toggled(self.point_info_open)
-                                .small()
-                                .h(px(28.))
-                                .ghost(),
-                            )
-                    }))
+        let action_count = self.operation_fields.len();
+        let title_label = div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD);
+        let title_label = if library_steps {
+            title_label.text_size(px(20.)).line_height(px(26.))
+        } else if editing_group {
+            title_label.text_size(px(18.)).line_height(px(24.))
+        } else {
+            title_label
+        };
+        let title_label = title_label
+            .id("point-context-name")
+            .overflow_hidden()
+            .text_ellipsis()
+            .whitespace_nowrap()
+            .tooltip(move |w, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(title_tooltip.clone()).build(w, cx)
+            });
+        let title = if library_steps {
+            column()
+                .gap_1()
+                .child(
+                    title_label
+                        .role(gpui_kit::Role::Heading)
+                        .aria_label(title.clone())
+                        .child(title),
+                )
+                .child(muted(format!("{action_count} 个步骤")))
+        } else {
+            let title = row()
+                .flex_1()
+                .min_w(px(110.))
+                .gap_2()
+                .child(title_label.child(title));
+            if editing_group {
+                title.child(
+                    row()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(muted(action_count.to_string()).font_family("Bahnschrift"))
+                        .child(muted("个动作")),
+                )
+            } else {
+                title.child(muted(format!("{action_count} 个动作")).flex_shrink_0())
+            }
+        };
+        let (group_title, point_title) = if editing_group {
+            (Some(title), None)
+        } else {
+            (None, Some(title))
+        };
+        let actions = row()
+            .gap_2()
+            .flex_wrap()
+            .children(point_title)
+            .children((!editing_group).then(|| {
+                div()
+                    .id("point-info-expansion")
+                    .role(gpui_kit::Role::Group)
+                    .aria_label("点位基础信息")
+                    .aria_expanded(self.point_info_open)
                     .child(
                         self.button(
-                            "operation-toggle-all",
-                            if any_expanded {
-                                "全部收起"
-                            } else {
-                                "全部展开"
-                            },
-                            Action::ToggleAllOps,
-                            self.operation_fields.is_empty(),
+                            "point-info-toggle",
+                            "点位信息",
+                            Action::TogglePointInfo,
+                            false,
                             cx,
                         )
-                        .accessibility_id("operation-toggle-all")
-                        .track_focus(&self.all_ops_focus)
+                        .accessibility_id("point-info-toggle")
+                        .track_focus(&self.point_info_focus)
+                        .toggled(self.point_info_open)
                         .small()
                         .h(px(28.))
                         .ghost(),
                     )
-                    .child(self.operation_add_menu(
-                        "operation-add-menu".to_owned(),
-                        "添加动作 ▾",
-                        None,
-                        cx,
-                    ))
-                    .child(
-                        self.button(
-                            "pack-steps",
-                            "打包为组",
-                            Action::Step(StepAction::PackStart),
-                            self.operation_fields.is_empty(),
-                            cx,
-                        )
-                        .small()
-                        .ghost(),
-                    ),
-            );
-        let mut list = column()
-            .id("operation-list")
-            .accessibility_id("operation-list")
-            .role(gpui_kit::Role::Group)
-            .aria_label("动作编排列表")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.operation_scroll)
-            .px_4()
-            .pb_4()
-            .on_drop(cx.listener(
-                |view, payload: &super::interaction::OperationDragPayload, window, cx| {
-                    view.finish_operation_drag(payload, window, cx);
-                },
-            ));
+            }))
+            .child(
+                self.button(
+                    "operation-toggle-all",
+                    if any_expanded {
+                        "全部收起"
+                    } else {
+                        "全部展开"
+                    },
+                    Action::ToggleAllOps,
+                    self.operation_fields.is_empty(),
+                    cx,
+                )
+                .accessibility_id("operation-toggle-all")
+                .track_focus(&self.all_ops_focus)
+                .small()
+                .h(px(28.))
+                .ghost(),
+            )
+            .child(self.operation_add_menu("operation-add-menu".to_owned(), "添加动作 ▾", None, cx))
+            .child(
+                self.button(
+                    "pack-steps",
+                    "打包为组",
+                    Action::Step(StepAction::PackStart),
+                    self.operation_fields.is_empty(),
+                    cx,
+                )
+                .small()
+                .ghost(),
+            )
+            .children(self.definition_save_button(cx));
+        let toolbar = column().flex_shrink_0();
+        let toolbar = if library_steps {
+            toolbar.px_5().py_3()
+        } else if editing_group {
+            toolbar.gap_2().px_4().py_2()
+        } else {
+            toolbar.gap(px(3.)).px_4().py_1()
+        };
+        let toolbar = match group_title {
+            Some(title) if library_steps => {
+                toolbar.child(self.step_context_toolbar(title, Some(actions), cx))
+            }
+            Some(title) => toolbar
+                .child(self.step_context_toolbar(title, None, cx))
+                .child(actions),
+            None => toolbar.child(actions),
+        };
+        let toolbar = if library_steps {
+            toolbar
+        } else {
+            toolbar.border_b_1().border_color(color(BORDER))
+        };
+        let list_body = column().pb_4();
+        let mut list = if library_steps {
+            list_body.px_5().pt_3().gap_2()
+        } else {
+            list_body.px_4()
+        }
+        .id("operation-list")
+        .accessibility_id("operation-list")
+        .role(gpui_kit::Role::Group)
+        .aria_label("动作编排列表")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&self.operation_scroll)
+        .on_drop(cx.listener(
+            |view, payload: &super::interaction::OperationDragPayload, window, cx| {
+                view.finish_operation_drag(payload, window, cx);
+            },
+        ));
         if self.point_info_open && self.steps.at_point_root() {
             list = list.child(
                 column()
@@ -1336,10 +1386,19 @@ impl Manager {
             );
         }
         if self.operation_fields.is_empty() {
-            list = list.child(empty(
-                "暂无动作",
-                "添加第一个动作开始编排；拖动手柄可调整顺序，时间单位为毫秒。",
-            ));
+            list = list.child(if editing_group {
+                let state = empty("动作组还没有步骤", "使用上方的「添加动作」添加第一步。");
+                if library_steps {
+                    catalog::catalog_card().child(state.p_4())
+                } else {
+                    state
+                }
+            } else {
+                empty(
+                    "暂无动作",
+                    "添加第一个动作开始编排；拖动手柄可调整顺序，时间单位为毫秒。",
+                )
+            });
         }
         for (i, op) in self.operation_fields.iter().enumerate() {
             list = list.child(
@@ -1352,18 +1411,27 @@ impl Manager {
                     .child(self.operation_panel(i, op, cx)),
             );
         }
+        let toolbar_shell = div()
+            .id("operation-toolbar")
+            .accessibility_id("operation-toolbar")
+            .role(gpui_kit::Role::Group)
+            .aria_label("动作编排工具栏")
+            .flex_shrink_0();
+        let toolbar_shell = if library_steps {
+            toolbar_shell
+                .bg(color(SURFACE))
+                .border_b_1()
+                .border_color(color(BORDER))
+        } else {
+            toolbar_shell
+        };
         column()
             .relative()
             .size_full()
             .min_h_0()
-            .bg(color(SURFACE))
+            .bg(color(if library_steps { CANVAS } else { SURFACE }))
             .child(
-                div()
-                    .id("operation-toolbar")
-                    .accessibility_id("operation-toolbar")
-                    .role(gpui_kit::Role::Group)
-                    .aria_label("动作编排工具栏")
-                    .flex_shrink_0()
+                toolbar_shell
                     .child(toolbar)
                     .children(self.step_auxiliary_panel(cx)),
             )

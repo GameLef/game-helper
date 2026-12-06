@@ -144,6 +144,52 @@ fn publishing_a_library_switches_the_entire_compiled_cache_set() {
 }
 
 #[test]
+fn shared_deletion_only_publishes_when_definitions_and_saved_routes_allow_it() {
+    let (_dir, paths) = sandbox();
+    let mut library = SharedLibraryFile::open(&paths).unwrap();
+    library.value = sample_library(120);
+    library.value.groups[0].parameters = serde_json::from_value(json!([
+        {"id":"period","name":"时长","kind":"duration","value":100}
+    ]))
+    .unwrap();
+    library.save(&paths).unwrap();
+    let mut route = linked_route();
+    let call = &mut route.points[0].operations[0];
+    call.set_enabled(false);
+    call.params
+        .insert("arguments".into(), json!({"period": 42}));
+    let path = paths.route_path("使用动作组").unwrap();
+    fs::write(path, route.yaml().unwrap()).unwrap();
+
+    let mut candidate = library.clone();
+    candidate.value.groups.retain(|g| g.id != "unused");
+    candidate.save(&paths).unwrap();
+    assert_eq!(
+        SharedLibraryFile::open(&paths).unwrap().value,
+        candidate.value
+    );
+    let cache = paths.cache_path("使用动作组").unwrap();
+    let manifest = fs::read(paths.library_path()).unwrap();
+    let cached = fs::read(&cache).unwrap();
+
+    let mut removed_parameter = candidate.clone();
+    removed_parameter.value.groups[0].parameters.clear();
+    let error = removed_parameter.save(&paths).unwrap_err().to_string();
+    assert!(
+        error.contains("使用动作组") && error.contains("未定义形参 period"),
+        "{error}"
+    );
+
+    let mut removed_global = candidate.clone();
+    removed_global.value.variables.clear();
+    let error = removed_global.save(&paths).unwrap_err().to_string();
+    assert!(error.contains("找不到 global 变量 delay"), "{error}");
+    assert_eq!(fs::read(paths.library_path()).unwrap(), manifest);
+    assert_eq!(paths.cache_path("使用动作组").unwrap(), cache);
+    assert_eq!(fs::read(cache).unwrap(), cached);
+}
+
+#[test]
 fn imported_nested_dependencies_are_staged_remapped_and_reused() {
     let (_dir, paths) = sandbox();
     let mut source = SharedLibraryFile::default();

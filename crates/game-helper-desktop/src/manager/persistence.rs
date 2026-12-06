@@ -79,72 +79,124 @@ impl Manager {
 
     /// Uses committed operation descriptors, so invalid text never blocks disclosure.
     pub(super) fn remember_operation_state(&mut self) -> Result<()> {
-        if !self.steps.at_point_root() {
-            return Ok(());
-        }
-        let Some(doc) = self.document.as_ref() else {
-            return Ok(());
-        };
-        if doc.mode() != EditMode::Form {
-            return Ok(());
-        }
-        let Some((route, key)) = self.current_ui_key()? else {
-            return Ok(());
-        };
-        let Some(point) = self.selected.and_then(|i| doc.route().points.get(i)) else {
-            return Ok(());
-        };
-        if point.operations.len() != self.operation_fields.len() {
-            return Ok(());
-        }
-        let states = point
-            .operations
+        let layout: Vec<_> = self
+            .operation_fields
             .iter()
-            .zip(&self.operation_fields)
-            .map(|(descriptor, fields)| OperationUiState {
-                id: fields.ui_id,
-                expanded: fields.expanded,
-                descriptor: descriptor.clone(),
-            })
-            .collect::<Vec<_>>();
-        // Keep the saved descriptors for discard, while remembering disclosure
-        // choices made to identities that still belong to the saved route.
-        for baseline in &mut self.ui_baseline {
-            for saved in &mut baseline.operations {
-                if let Some(current) = states.iter().find(|current| current.id == saved.id) {
-                    saved.expanded = current.expanded;
+            .map(|fields| (Some(fields.ui_id), fields.expanded))
+            .collect();
+        self.remember_step_layout(&layout, None)
+    }
+
+    pub(super) fn remember_step_layout(
+        &mut self,
+        layout: &[(Option<u64>, bool)],
+        copied: Option<(usize, u64)>,
+    ) -> Result<()> {
+        let Some(scope) = self.step_ui_scope()? else {
+            return Ok(());
+        };
+        let descriptors = self.root_steps().to_vec();
+        let path = &self.steps.path;
+        let previous = scope.rows(&self.ui_state).unwrap_or_default();
+        let mut tree = previous.to_vec();
+        let mut staged = self.ui_state.clone();
+        let mut rows = &mut tree;
+        let mut operations = descriptors;
+        for &index in path {
+            let descriptor = operations.get(index).context("动作组已不存在")?;
+            let parent = rows.get_mut(index).context("动作组界面状态已失效")?;
+            let children = steps::members(descriptor)?;
+            parent.descriptor = descriptor.clone();
+            operations = children;
+            rows = &mut parent.children;
+        }
+        if operations.len() != layout.len() {
+            return Ok(());
+        }
+        let by_id: BTreeMap<_, _> = rows.iter().map(|row| (row.id, row)).collect();
+        let mut updated = Vec::with_capacity(layout.len());
+        for (index, (descriptor, &(id, expanded))) in operations.iter().zip(layout).enumerate() {
+            let mut row = if let Some(saved) = id.and_then(|id| by_id.get(&id)) {
+                let mut row = (*saved).clone();
+                // Detaching a shared reference introduces an independent child list.
+                if row.descriptor.kind != descriptor.kind {
+                    row.children = staged
+                        .reconcile_operations(&[], std::slice::from_ref(descriptor))?
+                        .remove(0)
+                        .children;
+                }
+                row
+            } else if let Some((copy_index, source)) = copied
+                && copy_index == index
+                && let Some(source) = by_id.get(&source)
+            {
+                staged
+                    .copy_operations(std::slice::from_ref(*source))?
+                    .remove(0)
+            } else {
+                staged
+                    .reconcile_operations(&[], std::slice::from_ref(descriptor))?
+                    .remove(0)
+            };
+            row.descriptor = descriptor.clone();
+            row.expanded = expanded;
+            updated.push(row);
+        }
+        let expansion = updated.iter().map(|row| (row.id, row.expanded)).collect();
+        *rows = updated;
+        scope.put(&mut staged, tree)?;
+        if previous != scope.rows(&staged).unwrap_or_default() {
+            self.ui_state = staged;
+            self.ui_changed();
+        }
+        match scope {
+            StepUiScope::Point(..) => {
+                for point in &mut self.ui_baseline {
+                    overlay_disclosure(&mut point.operations, &expansion);
                 }
             }
-        }
-        let previous = self.ui_state.point(&route, key).cloned();
-        self.ui_state.put_point(&route, key, states)?;
-        if previous.as_ref() != self.ui_state.point(&route, key) {
-            self.ui_changed();
+            StepUiScope::Group(_) => {
+                if let Some(session) = &mut self.steps.definition_session {
+                    overlay_disclosure(&mut session.ui_baseline, &expansion);
+                }
+            }
         }
         Ok(())
     }
 
+    fn step_ui_scope(&self) -> Result<Option<StepUiScope>> {
+        if let Some(group) = &self.steps.definition {
+            return Ok(Some(StepUiScope::Group(group.id.clone())));
+        }
+        if self
+            .document
+            .as_ref()
+            .is_some_and(|doc| doc.mode() == EditMode::Form)
+        {
+            return Ok(self
+                .current_ui_key()?
+                .map(|(route, key)| StepUiScope::Point(route, key)));
+        }
+        Ok(None)
+    }
+
     pub(super) fn restore_operation_states(&mut self) -> Vec<OperationUiState> {
         let restored = (|| -> Result<Vec<OperationUiState>> {
-            let Some((route, key)) = self.current_ui_key()? else {
+            let Some(scope) = self.step_ui_scope()? else {
                 return Ok(Vec::new());
             };
-            let operations = self
-                .document
-                .as_ref()
-                .and_then(|doc| self.selected.and_then(|i| doc.route().points.get(i)))
-                .map(|point| point.operations.clone())
-                .unwrap_or_default();
-            let states = self.ui_state.reconcile_point(&route, key, &operations)?;
-            // Reconciliation on first view is memory-only; simply viewing a route does not write.
-            cache_reconciled_point(
-                &mut self.ui_state,
-                &mut self.ui_persisted_state,
-                &route,
-                key,
-                states.clone(),
-            )?;
-            Ok(states)
+            let operations = self.root_steps().to_vec();
+            let previous = scope.rows(&self.ui_state).unwrap_or_default().to_vec();
+            let states = self.ui_state.reconcile_operations(&previous, &operations)?;
+            let current = steps_at(&states, &self.steps.path)
+                .context("动作组界面状态已失效")?
+                .to_vec();
+            // Reconciliation on first view is memory-only, including legacy v1 records.
+            if scope.rows(&self.ui_state) == scope.rows(&self.ui_persisted_state) {
+                scope.put(&mut self.ui_persisted_state, states.clone())?;
+            }
+            scope.put(&mut self.ui_state, states)?;
+            Ok(current)
         })();
         match restored {
             Ok(states) => states,
@@ -153,6 +205,21 @@ impl Manager {
                 Vec::new()
             }
         }
+    }
+
+    pub(super) fn restore_discarded_group_ui(&mut self) -> Result<()> {
+        let group = self.steps.definition.as_ref().context("请选择共享动作组")?;
+        let session = self
+            .steps
+            .definition_session
+            .as_ref()
+            .context("请选择共享动作组")?;
+        if self.ui_state.groups.get(&group.id) != Some(&session.ui_baseline) {
+            self.ui_state
+                .put_group(&group.id, session.ui_baseline.clone())?;
+            self.ui_changed();
+        }
+        Ok(())
     }
 
     pub(super) fn schedule_ui_persistence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -254,12 +321,23 @@ impl Manager {
                                 return;
                             }
                         };
-                        let baseline = match remap_ui_baseline(
-                            &mut merged,
-                            &view.ui_baseline,
-                            &mut identities,
-                        ) {
-                            Ok(baseline) => baseline,
+                        let baselines = (|| -> Result<_> {
+                            let points =
+                                remap_ui_baseline(&mut merged, &view.ui_baseline, &mut identities)?;
+                            let group = view
+                                .steps
+                                .definition_session
+                                .as_ref()
+                                .map(|session| {
+                                    let mut rows = session.ui_baseline.clone();
+                                    remap_saved_rows(&mut merged, &mut rows, &mut identities)?;
+                                    Ok::<_, anyhow::Error>(rows)
+                                })
+                                .transpose()?;
+                            Ok((points, group))
+                        })();
+                        let (baseline, group_baseline) = match baselines {
+                            Ok(baselines) => baselines,
                             Err(error) => {
                                 view.ui_error = Some(format!("展开状态重试失败：{error:#}"));
                                 cx.notify();
@@ -272,20 +350,14 @@ impl Manager {
                         view.ui_persisted_state = remote;
                         view.ui_error = None;
                         // Match identities, not positions: remote state may have a different order.
-                        for fields in &mut view.operation_fields {
-                            if let Some(id) = identities.get(&fields.ui_id) {
-                                fields.ui_id = *id;
-                                if let Some(state) = view
-                                    .ui_state
-                                    .routes
-                                    .values()
-                                    .flatten()
-                                    .flat_map(|point| &point.operations)
-                                    .find(|state| state.id == *id)
-                                {
-                                    fields.expanded = state.expanded;
-                                }
-                            }
+                        remap_live_rows(&view.ui_state, &identities, &mut view.operation_fields);
+                        if let Some(session) = &mut view.steps.definition_session {
+                            session.ui_baseline = group_baseline.unwrap_or_default();
+                            remap_live_rows(
+                                &view.ui_state,
+                                &identities,
+                                &mut session.working_fields,
+                            );
                         }
                         view.ui_changed();
                         view.persist_ui_state(window, cx);
@@ -555,6 +627,42 @@ impl Manager {
     }
 }
 
+enum StepUiScope {
+    Point(String, PointUiKey),
+    Group(String),
+}
+
+impl StepUiScope {
+    fn rows<'a>(&self, state: &'a ManagerUiState) -> Option<&'a [OperationUiState]> {
+        match self {
+            Self::Point(route, key) => state.point(route, *key).map(|p| p.operations.as_slice()),
+            Self::Group(id) => state.groups.get(id).map(Vec::as_slice),
+        }
+    }
+
+    fn put(&self, state: &mut ManagerUiState, rows: Vec<OperationUiState>) -> Result<()> {
+        match self {
+            Self::Point(route, key) => state.put_point(route, *key, rows),
+            Self::Group(id) => state.put_group(id, rows),
+        }
+    }
+}
+
+fn steps_at<'a>(rows: &'a [OperationUiState], path: &[usize]) -> Option<&'a [OperationUiState]> {
+    path.iter().try_fold(rows, |rows, &index| {
+        Some(rows.get(index)?.children.as_slice())
+    })
+}
+
+fn overlay_disclosure(rows: &mut [OperationUiState], expansion: &BTreeMap<u64, bool>) {
+    for row in rows {
+        if let Some(&expanded) = expansion.get(&row.id) {
+            row.expanded = expanded;
+        }
+        overlay_disclosure(&mut row.children, expansion);
+    }
+}
+
 /// Move a point and its optional cached action state as one slot. Selection is
 /// positional, so every crossed index must follow its original point.
 fn move_point_slot<T>(
@@ -618,36 +726,52 @@ fn remap_ui_baseline(
     baseline: &[PointUiState],
     identities: &mut BTreeMap<u64, u64>,
 ) -> Result<Vec<PointUiState>> {
-    let mut allocator = state.clone();
     let mut remapped = baseline.to_vec();
-    let mut mapping = identities.clone();
     for point in &mut remapped {
-        for saved in &mut point.operations {
-            let old_id = saved.id;
-            saved.id = if let Some(id) = mapping.get(&old_id) {
-                *id
-            } else {
-                // Removed working rows still exist in the saved route. Reserve
-                // fresh IDs for discard so a remote writer cannot own their IDs.
-                let id = allocator.fresh_operation(&saved.descriptor)?.id;
-                mapping.insert(old_id, id);
-                id
-            };
-            if let Some(current) = state
-                .routes
-                .values()
-                .flatten()
-                .flat_map(|point| &point.operations)
-                .find(|current| current.id == saved.id)
-            {
-                saved.expanded = current.expanded;
+        remap_saved_rows(state, &mut point.operations, identities)?;
+    }
+    Ok(remapped)
+}
+
+fn remap_saved_rows(
+    state: &mut ManagerUiState,
+    rows: &mut [OperationUiState],
+    identities: &mut BTreeMap<u64, u64>,
+) -> Result<()> {
+    for saved in rows {
+        let old_id = saved.id;
+        saved.id = if let Some(&id) = identities.get(&old_id) {
+            id
+        } else {
+            // A discarded removal can bring this row back. Reserve an ID
+            // that the other writer cannot already own.
+            let mut leaf = saved.descriptor.clone();
+            leaf.params.remove("operations");
+            let id = state.fresh_operation(&leaf)?.id;
+            identities.insert(old_id, id);
+            id
+        };
+        if let Some(current) = state.operation(saved.id) {
+            saved.expanded = current.expanded;
+        }
+        remap_saved_rows(state, &mut saved.children, identities)?;
+    }
+    Ok(())
+}
+
+fn remap_live_rows(
+    state: &ManagerUiState,
+    identities: &BTreeMap<u64, u64>,
+    rows: &mut [OperationFields],
+) {
+    for fields in rows {
+        if let Some(&id) = identities.get(&fields.ui_id) {
+            fields.ui_id = id;
+            if let Some(saved) = state.operation(id) {
+                fields.expanded = saved.expanded;
             }
-            // Keep the saved descriptor, even if the working action was edited.
         }
     }
-    state.next_id = allocator.next_id;
-    *identities = mapping;
-    Ok(remapped)
 }
 
 fn merge_ui_changes(
@@ -686,53 +810,83 @@ fn merge_ui_changes(
             }
             if let Some(after) = after {
                 let operations = remote.copy_operations(&after.operations)?;
-                identities.extend(
-                    after
-                        .operations
-                        .iter()
-                        .zip(&operations)
-                        .map(|(old, new)| (old.id, new.id)),
-                );
+                map_copied_rows(&after.operations, &operations, &mut identities);
                 remote.put_point(&route, key, operations)?;
             } else {
                 remote.remove_point(&route, &key);
             }
         }
     }
-    // Unchanged local records may have been changed by the other writer. Match
-    // their live identities within the same point, consuming duplicate content.
-    for (route, points) in &local.routes {
-        for point in points {
-            let Some(merged) = remote.point(route, point.key) else {
-                continue;
-            };
-            let mut consumed = std::collections::BTreeSet::new();
-            for operation in &point.operations {
-                if identities.contains_key(&operation.id) {
-                    continue;
-                }
-                let matching = merged
-                    .operations
-                    .iter()
-                    .find(|candidate| {
-                        !consumed.contains(&candidate.id)
-                            && candidate.id == operation.id
-                            && candidate.descriptor == operation.descriptor
-                    })
-                    .or_else(|| {
-                        merged.operations.iter().find(|candidate| {
-                            !consumed.contains(&candidate.id)
-                                && candidate.descriptor == operation.descriptor
-                        })
-                    });
-                if let Some(matching) = matching {
-                    consumed.insert(matching.id);
-                    identities.insert(operation.id, matching.id);
-                }
+    for id in base
+        .groups
+        .keys()
+        .chain(local.groups.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let before = base.groups.get(id);
+        let after = local.groups.get(id);
+        if before != after {
+            if let Some(after) = after {
+                let operations = remote.copy_operations(after)?;
+                map_copied_rows(after, &operations, &mut identities);
+                remote.put_group(id, operations)?;
+            } else {
+                remote.groups.remove(id);
             }
         }
     }
+    // Unchanged local records may have been changed by the other writer.
+    for (route, points) in &local.routes {
+        for point in points {
+            if let Some(merged) = remote.point(route, point.key) {
+                map_matched_rows(&point.operations, &merged.operations, &mut identities);
+            }
+        }
+    }
+    for (id, rows) in &local.groups {
+        if let Some(merged) = remote.groups.get(id) {
+            map_matched_rows(rows, merged, &mut identities);
+        }
+    }
     Ok((remote, identities))
+}
+
+fn map_copied_rows(
+    source: &[OperationUiState],
+    copy: &[OperationUiState],
+    identities: &mut BTreeMap<u64, u64>,
+) {
+    for (old, new) in source.iter().zip(copy) {
+        identities.insert(old.id, new.id);
+        map_copied_rows(&old.children, &new.children, identities);
+    }
+}
+
+fn map_matched_rows(
+    local: &[OperationUiState],
+    merged: &[OperationUiState],
+    identities: &mut BTreeMap<u64, u64>,
+) {
+    let mut consumed = std::collections::BTreeSet::new();
+    for operation in local {
+        if let Some(&id) = identities.get(&operation.id) {
+            consumed.insert(id);
+            continue;
+        }
+        let matches = |candidate: &&OperationUiState| {
+            !consumed.contains(&candidate.id) && candidate.descriptor == operation.descriptor
+        };
+        let matching = merged
+            .iter()
+            .filter(matches)
+            .find(|candidate| candidate.id == operation.id)
+            .or_else(|| merged.iter().find(matches));
+        if let Some(matching) = matching {
+            consumed.insert(matching.id);
+            identities.insert(operation.id, matching.id);
+            map_matched_rows(&operation.children, &matching.children, identities);
+        }
+    }
 }
 
 fn next_point_id(points: &[Point]) -> Result<u64> {
@@ -818,6 +972,40 @@ mod tests {
             identities[&old],
             merged.point("routes/a.yaml", key).unwrap().operations[0].id
         );
+        merged.validate().unwrap();
+    }
+
+    #[test]
+    fn retry_keeps_other_groups_and_remaps_saved_nested_disclosure() {
+        let mut base = ManagerUiState::default();
+        let mut nested = Operation::new(OpKind::Group, [0.5, 0.5]);
+        nested.params.insert(
+            "operations".into(),
+            serde_json::json!([operation("saved child")]),
+        );
+        let row = base.fresh_operation(&nested).unwrap();
+        base.put_group("edited", vec![row]).unwrap();
+        let row = base.fresh_operation(&operation("other group")).unwrap();
+        base.put_group("other", vec![row]).unwrap();
+        let mut saved = base.groups["edited"].clone();
+        let old_child = saved[0].children[0].id;
+        let mut local = base.clone();
+        let mut draft = saved.clone();
+        draft[0].children[0].descriptor.name = "draft child".into();
+        draft[0].children[0].expanded = false;
+        overlay_disclosure(&mut saved, &BTreeMap::from([(old_child, false)]));
+        local.put_group("edited", draft).unwrap();
+        let mut remote = base.clone();
+        remote.groups.get_mut("other").unwrap()[0].expanded = false;
+        let other = remote.groups["other"].clone();
+        let (mut merged, mut ids) = merge_ui_changes(&base, &local, remote).unwrap();
+        assert_eq!(merged.groups["other"], other);
+        assert!(!merged.operation(ids[&old_child]).unwrap().expanded);
+        remap_saved_rows(&mut merged, &mut saved, &mut ids).unwrap();
+        assert_eq!(saved[0].children[0].id, ids[&old_child]);
+        assert_eq!(saved[0].children[0].descriptor.name, "saved child");
+        assert!(!saved[0].children[0].expanded);
+        merged.put_group("edited", saved).unwrap();
         merged.validate().unwrap();
     }
 

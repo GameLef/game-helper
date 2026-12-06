@@ -47,13 +47,14 @@ pub(super) struct StepEditor {
     parameters: Vec<Variable>,
     pub(super) chooser: Option<GroupChooser>,
     pub(super) pack: Option<PackDraft>,
-    definition_session: Option<Box<DefinitionSession>>,
+    pub(super) definition_session: Option<Box<DefinitionSession>>,
 }
 
-struct DefinitionSession {
+pub(super) struct DefinitionSession {
     dirty: bool,
+    pub(super) ui_baseline: Vec<OperationUiState>,
     working_steps: StepEditor,
-    working_fields: Vec<OperationFields>,
+    pub(super) working_fields: Vec<OperationFields>,
     working_subscriptions: Vec<Subscription>,
     working_scroll: ScrollHandle,
     back_focus: FocusHandle,
@@ -77,7 +78,7 @@ fn is_group(op: &Operation) -> bool {
     matches!(op.kind, OpKind::Group | OpKind::GroupRef)
 }
 
-fn members(op: &Operation) -> Result<Vec<Operation>> {
+pub(super) fn members(op: &Operation) -> Result<Vec<Operation>> {
     ensure!(op.kind == OpKind::Group, "请选择独立动作组");
     serde_json::from_value(op.params.get("operations").cloned().context("缺少子步骤")?)
         .context("读取子步骤失败")
@@ -102,7 +103,7 @@ impl Manager {
         self.steps.definition.is_some()
     }
 
-    fn root_steps(&self) -> &[Operation] {
+    pub(super) fn root_steps(&self) -> &[Operation] {
         if let Some(group) = &self.steps.definition {
             &group.operations
         } else {
@@ -219,6 +220,7 @@ impl Manager {
         self.cancel_list_drag(cx);
         let session = DefinitionSession {
             dirty: false,
+            ui_baseline: Vec::new(),
             working_steps: std::mem::take(&mut self.steps),
             working_fields: std::mem::take(&mut self.operation_fields),
             working_subscriptions: std::mem::take(&mut self.operation_subscriptions),
@@ -229,6 +231,13 @@ impl Manager {
         self.steps.definition_session = Some(Box::new(session));
         self.steps.definition = Some(group);
         self.sync_steps(window, cx);
+        let group_id = &self.steps.definition.as_ref().unwrap().id;
+        self.steps.definition_session.as_mut().unwrap().ui_baseline = self
+            .ui_state
+            .groups
+            .get(group_id)
+            .cloned()
+            .unwrap_or_default();
         Ok(())
     }
 
@@ -371,11 +380,7 @@ impl Manager {
     pub(super) fn sync_steps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_list_drag(cx);
         self.drag_epoch = self.drag_epoch.wrapping_add(1);
-        let restored = if self.steps.at_point_root() {
-            self.restore_operation_states()
-        } else {
-            Vec::new()
-        };
+        let restored = self.restore_operation_states();
         let operations = match self.load_context() {
             Ok(operations) => operations,
             Err(error) => {
@@ -552,7 +557,10 @@ impl Manager {
                 });
                 return Ok(());
             }
-            DiscardDefinition => return self.leave_definition_steps(window, cx),
+            DiscardDefinition => {
+                self.restore_discarded_group_ui()?;
+                return self.leave_definition_steps(window, cx);
+            }
             ResumeDefinition => {
                 if let Some(focus) = self.steps.definition_back_focus() {
                     focus.focus(window, cx);
@@ -574,10 +582,12 @@ impl Manager {
             .collect();
         let focus;
         let mut library_change = None;
+        let mut copied = None;
         match action {
             Enter(index) => {
                 members(rows.get(index).context("动作组已不存在")?)?;
                 self.commit_step_rows(rows)?;
+                self.remember_operation_state()?;
                 self.steps.path.push(index);
                 self.steps.chooser = None;
                 self.steps.pack = None;
@@ -588,6 +598,7 @@ impl Manager {
             }
             Back => {
                 self.commit_step_rows(rows)?;
+                self.remember_operation_state()?;
                 focus = self.steps.path.pop();
                 self.steps.chooser = None;
                 self.steps.pack = None;
@@ -597,6 +608,7 @@ impl Manager {
             }
             FinishDefinition(true) => {
                 self.commit_step_rows(rows)?;
+                self.remember_operation_state()?;
                 let group = self.steps.definition.clone().context("请选择共享动作组")?;
                 let mut library = self.library.value.clone();
                 *library
@@ -634,6 +646,7 @@ impl Manager {
                 let op = rows.get(i).context("步骤已不存在")?.clone();
                 rows.insert(i + 1, op);
                 layout.insert(i + 1, (None, layout[i].1));
+                copied = layout[i].0.map(|id| (i + 1, id));
                 focus = Some(i + 1);
             }
             Toggle(i) => {
@@ -745,30 +758,16 @@ impl Manager {
             }
             view.steps.chooser = None;
             view.steps.pack = None;
+            let presentation = view.remember_step_layout(&layout, copied);
             view.sync_steps(window, cx);
-            view.restore_step_layout(layout)?;
             view.focus_step(focus, window, cx);
-            Ok(())
+            presentation
         };
         if let Some(lib) = library_change {
             self.publish_library(lib, window, cx, apply)
         } else {
             apply(self, window, cx)
         }
-    }
-
-    fn restore_step_layout(&mut self, layout: Vec<(Option<u64>, bool)>) -> Result<()> {
-        let top_level = self.steps.at_point_root();
-        for (row, (id, expanded)) in self.operation_fields.iter_mut().zip(layout) {
-            row.expanded = expanded;
-            if top_level {
-                row.ui_id = match id {
-                    Some(id) => id,
-                    None => self.ui_state.fresh_operation(&row.descriptor)?.id,
-                };
-            }
-        }
-        self.remember_operation_state()
     }
 
     fn focus_step(&self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {

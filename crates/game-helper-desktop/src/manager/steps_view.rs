@@ -73,32 +73,127 @@ impl Manager {
         )
     }
 
-    pub(super) fn step_context_toolbar(&self, cx: &Context<Self>) -> Option<Div> {
-        if self.steps.at_point_root() {
-            return None;
-        }
-        let mut bar = row().flex_wrap().py_1();
+    pub(super) fn group_step_menu(
+        &self,
+        index: usize,
+        operation: &OperationFields,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let id = format!("operation-more-{index}");
+        let manager = cx.weak_entity();
+        let epoch = self.drag_epoch;
+        let enable = if operation.descriptor.enabled() {
+            "禁用"
+        } else {
+            "启用"
+        };
+        let number = index + 1;
+        Button::new(id.clone())
+            .accessibility_id(id)
+            .accessibility_label(format!("动作 {number} 的更多操作"))
+            .label("更多 ▾")
+            .small()
+            .ghost()
+            .h(px(28.))
+            .disabled(self.controls_busy() || self.confirmation.is_some() || self.capture.is_some())
+            .dropdown_menu(move |mut menu, _, popup_cx| {
+                let actions = [
+                    ("step-enable", enable, StepAction::Toggle(index)),
+                    ("step-copy", "复制", StepAction::Copy(index)),
+                    ("op-delete", "删除", StepAction::Remove(index)),
+                ];
+                for (id, label, step) in actions {
+                    let action = Action::Step(step);
+                    let button_action = action.clone();
+                    let item_manager = manager.clone();
+                    let button_manager = manager.clone();
+                    let popup = popup_cx.weak_entity();
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            let manager = button_manager.clone();
+                            let popup = popup.clone();
+                            let action = button_action.clone();
+                            let mut button = Button::new((id, index))
+                                .accessibility_id(format!("{id}-{index}"))
+                                .accessibility_label(format!("{label}动作 {number}"))
+                                .label(label)
+                                .small()
+                                .ghost()
+                                .h(px(28.))
+                                .w_full()
+                                .justify_start();
+                            if id == "op-delete" {
+                                button = button.text_color(color(DANGER));
+                            }
+                            button.on_click(move |_, window, cx| {
+                                // UI Automation invokes the button without bubbling to the item.
+                                let _ = popup.update(cx, |_, cx| cx.emit(gpui_kit::DismissEvent));
+                                enqueue_operation_add(&manager, action.clone(), epoch, window, cx);
+                                cx.stop_propagation();
+                            })
+                        })
+                        .on_click(move |_, window, cx| {
+                            enqueue_operation_add(&item_manager, action.clone(), epoch, window, cx);
+                        }),
+                    );
+                }
+                menu
+            })
+    }
+
+    pub(super) fn step_context_toolbar(
+        &self,
+        title: Div,
+        actions: Option<Div>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut bar = row().gap_3().flex_wrap();
+        let mut context = column().flex_1().min_w(px(150.)).gap_1();
         if !self.steps.path.is_empty() {
-            let lineage = self
+            let root = if let Some(group) = &self.steps.definition {
+                group.name.clone()
+            } else {
+                let point_name = self.text("point_name", cx);
+                if point_name.trim().is_empty() {
+                    format!("第 {} 点", self.selected.unwrap_or(0) + 1)
+                } else {
+                    point_name
+                }
+            };
+            let mut ancestors = self
                 .context_groups()
                 .iter()
-                .map(|g| self.step_title(g))
+                .map(|group| self.step_title(group));
+            let _ = ancestors.next_back();
+            let lineage = std::iter::once(root)
+                .chain(ancestors)
                 .collect::<Vec<_>>()
                 .join("  ›  ");
-            bar = bar
-                .child(
-                    self.button(
-                        "steps-back",
-                        "返回上一级",
-                        Action::Step(StepAction::Back),
-                        false,
-                        cx,
-                    )
-                    .accessibility_id("steps-back")
-                    .small()
-                    .ghost(),
+            let tooltip = lineage.clone();
+            context = context.child(
+                muted(lineage)
+                    .line_height(px(16.))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .id("group-step-breadcrumb")
+                    .tooltip(move |w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx)
+                    }),
+            );
+            bar = bar.child(
+                self.button(
+                    "steps-back",
+                    "返回上一级",
+                    Action::Step(StepAction::Back),
+                    false,
+                    cx,
                 )
-                .child(muted(lineage));
+                .accessibility_id("steps-back")
+                .small()
+                .ghost()
+                .flex_shrink_0(),
+            );
         } else if let Some(focus) = self.steps.definition_back_focus() {
             bar = bar.child(
                 self.button(
@@ -111,26 +206,40 @@ impl Manager {
                 .accessibility_id("return-group-steps")
                 .track_focus(focus)
                 .small()
-                .ghost(),
+                .ghost()
+                .flex_shrink_0(),
             );
         }
-        if self.steps.definition.is_some() {
-            bar = bar.child(div().flex_1()).child(
-                self.button(
-                    "save-group-steps",
-                    "保存组定义",
-                    Action::Step(StepAction::FinishDefinition(true)),
-                    false,
-                    cx,
-                )
-                .accessibility_id("save-group-steps")
-                .small()
-                .primary()
-                .border_1()
-                .border_color(color(EMPHASIS)),
-            );
+        if let Some(actions) = actions {
+            column().gap_3().child(bar).child(
+                row()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(context.child(title))
+                    .child(actions),
+            )
+        } else {
+            bar.child(context.child(title))
         }
-        Some(bar)
+    }
+
+    pub(super) fn definition_save_button(&self, cx: &Context<Self>) -> Option<Button> {
+        self.steps.definition.as_ref()?;
+        Some(
+            self.button(
+                "save-group-steps",
+                "保存组定义",
+                Action::Step(StepAction::FinishDefinition(true)),
+                false,
+                cx,
+            )
+            .accessibility_id("save-group-steps")
+            .small()
+            .h(px(28.))
+            .primary()
+            .border_1()
+            .border_color(color(EMPHASIS)),
+        )
     }
 
     pub(super) fn step_auxiliary_panel(&self, cx: &Context<Self>) -> Option<Div> {

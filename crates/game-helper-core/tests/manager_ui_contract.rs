@@ -21,6 +21,13 @@ fn operation(name: &str) -> Operation {
     operation
 }
 
+fn group(name: &str, operations: &[Operation]) -> Operation {
+    let mut group = Operation::new(OpKind::Group, [0.5, 0.5]);
+    group.name = name.into();
+    group.params.insert("operations".into(), json!(operations));
+    group
+}
+
 fn write_state(paths: &AppPaths, bytes: &[u8]) {
     fs::create_dir_all(paths.manager_ui_state().parent().unwrap()).unwrap();
     fs::write(paths.manager_ui_state(), bytes).unwrap();
@@ -401,4 +408,173 @@ fn remove_and_allocation_overflow_do_not_corrupt_other_point_states() {
     );
     state.remove_route("ROUTES\\测试.YAML");
     assert!(state.routes.is_empty());
+}
+
+#[test]
+fn old_v1_state_hydrates_group_children_only_on_reconciliation() {
+    let (_dir, paths) = fixture();
+    let descriptor = group("outer", &[group("inner", &[operation("leaf")])]);
+    let bytes = serde_json::to_vec(&json!({
+        "format": "manager-ui/v1",
+        "nextId": 42,
+        "routes": {
+            "routes/a.yaml": [{
+                "key": {"id": 1, "occurrence": 0},
+                "operations": [{"id": 41, "expanded": false, "descriptor": descriptor}]
+            }]
+        }
+    }))
+    .unwrap();
+    write_state(&paths, &bytes);
+    let mut file = ManagerUiFile::open(&paths).unwrap();
+    assert!(file.state.groups.is_empty());
+    assert!(file.state.operation(41).unwrap().children.is_empty());
+    let serialized = serde_json::to_value(&file.state).unwrap();
+    assert!(serialized.get("groups").is_none());
+    assert!(
+        serialized["routes"]["routes/a.yaml"][0]["operations"][0]
+            .get("children")
+            .is_none()
+    );
+    file.save(&paths).unwrap();
+    assert_eq!(fs::read(paths.manager_ui_state()).unwrap(), bytes);
+
+    let key = PointUiKey::new(1, 0);
+    let rows = file
+        .state
+        .reconcile_point("routes/a.yaml", key, &[descriptor])
+        .unwrap();
+    assert_eq!(rows[0].id, 41);
+    assert!(!rows[0].expanded);
+    assert_eq!(rows[0].children[0].id, 42);
+    assert!(rows[0].children[0].expanded);
+    assert_eq!(rows[0].children[0].children[0].id, 43);
+    file.state.put_point("routes/a.yaml", key, rows).unwrap();
+    file.save(&paths).unwrap();
+    assert_eq!(ManagerUiFile::open(&paths).unwrap().state, file.state);
+}
+
+#[test]
+fn shared_group_ids_and_nested_expansion_roundtrip() {
+    let (_dir, paths) = fixture();
+    let mut file = ManagerUiFile::open(&paths).unwrap();
+    let state = &mut file.state;
+    let nested = group("inline", &[group("deep", &[operation("叶")])]);
+    let roots = [nested, Operation::group_ref("Team/Ä")];
+    let mut shared = state.reconcile_operations(&[], &roots).unwrap();
+    let leaf = &mut shared[0].children[0].children[0];
+    leaf.expanded = false;
+    let leaf_id = leaf.id;
+    state.put_group("Team/Ä", shared.clone()).unwrap();
+    state.put_group("team/ä", Vec::new()).unwrap();
+    let route_key = PointUiKey::new(1, 0);
+    let route = state
+        .reconcile_point("routes/a.yaml", route_key, &roots)
+        .unwrap();
+    assert_ne!(route[0].children[0].children[0].id, leaf_id);
+    assert!(route[1].children.is_empty());
+    state.put_point("routes/a.yaml", route_key, route).unwrap();
+    assert_eq!(state.reconcile_operations(&shared, &roots).unwrap(), shared);
+    file.save(&paths).unwrap();
+
+    let restored = ManagerUiFile::open(&paths).unwrap().state;
+    assert_eq!(restored, file.state);
+    assert_eq!(restored.groups["Team/Ä"], shared);
+    assert!(restored.groups["team/ä"].is_empty());
+    assert!(!restored.operation(leaf_id).unwrap().expanded);
+    let serialized = serde_json::to_value(&restored).unwrap();
+    assert!(serialized["groups"]["Team/Ä"][1].get("children").is_none());
+}
+
+#[test]
+fn nested_duplicate_children_reconcile_in_order_and_copy_independently() {
+    let mut state = ManagerUiState::default();
+    let duplicate = group("u", &[operation("leaf")]);
+    let root = group("root", &[duplicate.clone(), duplicate.clone()]);
+    let mut source = vec![state.fresh_operation(&root).unwrap()];
+    source[0].children[0].children[0].expanded = false;
+    let first = source[0].children[0].id;
+    let second = source[0].children[1].id;
+    assert_ne!(first, second);
+    state.put_group("source", source.clone()).unwrap();
+
+    let edited_root = group(
+        "root",
+        &[duplicate.clone(), operation("inserted"), duplicate],
+    );
+    // Form edits update the retained row's descriptor before reconciling its children.
+    let mut edited = source.clone();
+    edited[0].descriptor = edited_root.clone();
+    let edited = state.reconcile_operations(&edited, &[edited_root]).unwrap();
+    assert_eq!(edited[0].id, source[0].id);
+    assert_eq!(edited[0].children[0].id, first);
+    assert!(!edited[0].children[0].children[0].expanded);
+    assert_eq!(edited[0].children[2].id, second);
+    assert!(edited[0].children[2].children[0].expanded);
+    assert!(edited[0].children[1].expanded);
+    assert!(edited[0].children[1].id > second);
+
+    let mut copy = state.copy_operations(&source).unwrap();
+    assert!(copy[0].id > source[0].children[1].children[0].id);
+    for (copied, original) in copy[0].children.iter().zip(&source[0].children) {
+        assert_ne!(copied.id, original.id);
+        assert_ne!(copied.children[0].id, original.children[0].id);
+        assert_eq!(copied.children[0].expanded, original.children[0].expanded);
+    }
+    let before = state.clone();
+    let key = PointUiKey::new(1, 0);
+    let new_id = copy[0].children[0].children[0].id;
+    copy[0].children[0].children[0].id = source[0].children[0].children[0].id;
+    assert!(state.put_point("routes/a.yaml", key, copy.clone()).is_err());
+    assert_eq!(state, before);
+    copy[0].children[0].children[0].id = new_id;
+    copy[0].children[0].children[0].expanded = true;
+    state.put_point("routes/a.yaml", key, copy.clone()).unwrap();
+    let original_id = source[0].children[0].children[0].id;
+    assert!(!state.operation(original_id).unwrap().expanded);
+    assert!(state.operation(new_id).unwrap().expanded);
+    assert!(state.put_group("another", copy.clone()).is_err());
+    assert!(state.validate().is_ok());
+
+    state.next_id = 1;
+    assert!(state.validate().is_err());
+    let max_id = copy[0].children[1].children[0].id;
+    assert_eq!(
+        state.fresh_operation(&operation("next")).unwrap().id,
+        max_id + 1
+    );
+    assert!(state.validate().is_ok());
+    state.groups.get_mut("source").unwrap()[0].children[0].children[0].id = new_id;
+    assert!(state.validate().is_err());
+}
+
+#[test]
+fn malformed_children_are_tolerated_and_deep_exhaustion_is_atomic() {
+    let mut state = ManagerUiState::default();
+    let mut malformed = group("malformed", &[]);
+    malformed
+        .params
+        .insert("operations".into(), json!([{"type": "unknown"}]));
+    let root = group("root", &[malformed, operation("sibling")]);
+    let row = state.fresh_operation(&root).unwrap();
+    assert_eq!(row.children.len(), 2);
+    assert!(row.children[0].children.is_empty());
+    let id = row.id;
+    state.put_group("root", vec![row]).unwrap();
+    assert!(state.validate().is_ok());
+    let restored = state.groups["root"].clone();
+    assert_eq!(
+        state
+            .reconcile_operations(&restored, &[root.clone()])
+            .unwrap()[0]
+            .id,
+        id
+    );
+
+    state.next_id = u64::MAX - 1;
+    let before = state.clone();
+    assert!(state.fresh_operation(&root).is_err());
+    assert!(state.reconcile_operations(&[], &[root]).is_err());
+    assert!(state.copy_operations(&restored).is_err());
+    assert_eq!(state, before);
 }

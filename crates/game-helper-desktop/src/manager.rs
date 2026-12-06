@@ -699,7 +699,11 @@ impl Manager {
                     self.library_open = Some(true);
                 }
             }
-            Action::Cancel => {}
+            Action::Cancel => {
+                if self.catalog_open() && !self.definition_steps_open() {
+                    self.focus_catalog_back(window, cx);
+                }
+            }
             Action::Discard(next) => {
                 self.ui_discard_pending = true;
                 self.action(*next, window, cx);

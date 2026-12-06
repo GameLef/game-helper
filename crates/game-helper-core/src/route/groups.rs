@@ -156,6 +156,86 @@ pub(super) fn binding<'a>(value: &'a Value, loc: &str) -> Result<Option<(&'a str
     Ok(Some((scope, id)))
 }
 
+/// 某个定义被移除前，需要在路线草稿里排查的引用。
+#[derive(Clone, Copy)]
+pub enum RouteReference<'a> {
+    GlobalVariable(&'a str),
+    RouteVariable(&'a str),
+    SharedGroup(&'a str),
+    SharedGroupArgument { group: &'a str, parameter: &'a str },
+}
+
+impl RouteReference<'_> {
+    fn matches_binding(self, value: &Value) -> bool {
+        let (scope, id) = match self {
+            Self::GlobalVariable(id) => ("global", id),
+            Self::RouteVariable(id) => ("var", id),
+            _ => return false,
+        };
+        value.get(scope).and_then(Value::as_str) == Some(id)
+    }
+
+    fn matches_operation(self, kind: &str, fields: &Map<String, Value>) -> bool {
+        let arguments = fields.get("arguments").and_then(Value::as_object);
+        match kind {
+            "group_ref" => {
+                let group_id = fields.get("groupId").and_then(Value::as_str);
+                match self {
+                    Self::SharedGroup(id) => group_id == Some(id),
+                    Self::SharedGroupArgument { group, parameter } => {
+                        group_id == Some(group)
+                            && arguments.is_some_and(|args| args.contains_key(parameter))
+                    }
+                    _ => {
+                        arguments.is_some_and(|args| args.values().any(|v| self.matches_binding(v)))
+                    }
+                }
+            }
+            "group" => {
+                arguments.is_some_and(|args| args.values().any(|v| self.matches_binding(v)))
+                    || fields
+                        .get("parameters")
+                        .and_then(Value::as_array)
+                        .is_some_and(|params| {
+                            params.iter().any(|param| {
+                                param.get("value").is_some_and(|v| self.matches_binding(v))
+                            })
+                        })
+                    || fields
+                        .get("operations")
+                        .and_then(Value::as_array)
+                        .is_some_and(|ops| {
+                            ops.iter().filter_map(Value::as_object).any(|op| {
+                                op.get("type")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|kind| self.matches_operation(kind, op))
+                            })
+                        })
+            }
+            _ => OpKind::ALL
+                .into_iter()
+                .find(|op| op.label() == kind)
+                .is_some_and(|op| {
+                    fields_for(op)
+                        .iter()
+                        .any(|field| fields.get(*field).is_some_and(|v| self.matches_binding(v)))
+                }),
+        }
+    }
+}
+
+impl Route {
+    /// 在内存模型中检查引用，包含尚未保存的步骤和已禁用的步骤。
+    pub fn first_reference(&self, reference: RouteReference<'_>) -> Option<&Point> {
+        self.points.iter().find(|point| {
+            point
+                .operations
+                .iter()
+                .any(|op| reference.matches_operation(op.kind.label(), &op.params))
+        })
+    }
+}
+
 impl Operation {
     pub fn enabled(&self) -> bool {
         self.params

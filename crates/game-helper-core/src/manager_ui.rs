@@ -1,6 +1,6 @@
 //! Route-manager presentation state, stored separately from executable routes.
 use crate::{
-    route::{Operation, Point},
+    route::{OpKind, Operation, Point},
     storage::{AppPaths, DiskSnapshot, json_bytes, save_atomic},
 };
 use anyhow::{Context, Result, ensure};
@@ -45,6 +45,8 @@ pub struct OperationUiState {
     pub id: u64,
     pub expanded: bool,
     pub descriptor: Operation,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<OperationUiState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,6 +62,9 @@ pub struct ManagerUiState {
     /// The next identity to allocate; never decreases when entries are removed.
     pub next_id: u64,
     pub routes: BTreeMap<String, Vec<PointUiState>>,
+    /// Shared group IDs are stored verbatim, including case.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, Vec<OperationUiState>>,
 }
 
 impl Default for ManagerUiState {
@@ -68,6 +73,7 @@ impl Default for ManagerUiState {
             format: FORMAT.into(),
             next_id: 1,
             routes: BTreeMap::new(),
+            groups: BTreeMap::new(),
         }
     }
 }
@@ -140,22 +146,7 @@ fn normalize_relative_key(path: &str) -> Result<String> {
     normalize_path(&path, false)
 }
 
-fn canonical_value(value: &Value) -> Value {
-    match value {
-        Value::Array(values) => Value::Array(values.iter().map(canonical_value).collect()),
-        Value::Object(values) => {
-            let sorted: BTreeMap<_, _> = values
-                .iter()
-                .map(|(key, value)| (key.clone(), canonical_value(value)))
-                .collect();
-            Value::Object(sorted.into_iter().collect())
-        }
-        value => value.clone(),
-    }
-}
-
-fn canonical_operation(operation: &Operation) -> Operation {
-    let mut operation = operation.clone();
+fn canonicalize_operation(operation: &mut Operation) {
     let defaults = Operation::new(operation.kind, [0.5, 0.5]);
     // These fields are optional in route/v2 and materialized by the form/parser.
     // Required coordinates, keys and durations must not be invented here.
@@ -179,16 +170,112 @@ fn canonical_operation(operation: &Operation) -> Operation {
     if operation.params.get("jitter").and_then(Value::as_f64) == Some(0.0) {
         operation.params.remove("jitter");
     }
-    let params: BTreeMap<_, _> = operation
-        .params
-        .iter()
-        .map(|(key, value)| (key.clone(), canonical_value(value)))
-        .collect();
-    Operation {
-        kind: operation.kind,
-        name: operation.name,
-        params: params.into_iter().collect(),
+    operation.params.sort_keys();
+    for value in operation.params.values_mut() {
+        value.sort_all_objects();
     }
+}
+
+fn operations_in_tree(roots: &[OperationUiState]) -> impl Iterator<Item = &OperationUiState> {
+    let mut levels = vec![roots.iter()];
+    std::iter::from_fn(move || {
+        loop {
+            if let Some(operation) = levels.last_mut()?.next() {
+                if !operation.children.is_empty() {
+                    levels.push(operation.children.iter());
+                }
+                return Some(operation);
+            }
+            levels.pop();
+        }
+    })
+}
+
+fn canonicalize_operations(operations: &mut [OperationUiState]) {
+    for operation in operations {
+        canonicalize_operation(&mut operation.descriptor);
+        canonicalize_operations(&mut operation.children);
+    }
+}
+
+fn allocate_id(next_id: &mut u64) -> Result<u64> {
+    let id = *next_id;
+    *next_id = id.checked_add(1).context("动作界面身份已耗尽")?;
+    Ok(id)
+}
+
+fn reconcile_operation_list(
+    previous: &[OperationUiState],
+    operations: impl Iterator<Item = Operation>,
+    next_id: &mut u64,
+) -> Result<Vec<OperationUiState>> {
+    let mut consumed = vec![false; previous.len()];
+    operations
+        .map(|mut descriptor| {
+            canonicalize_operation(&mut descriptor);
+            let matched = previous
+                .iter()
+                .enumerate()
+                .find(|(index, stored)| !consumed[*index] && stored.descriptor == descriptor)
+                .map(|(index, stored)| {
+                    consumed[index] = true;
+                    stored
+                });
+            reconcile_operation(matched, descriptor, next_id)
+        })
+        .collect()
+}
+
+fn reconcile_operation(
+    previous: Option<&OperationUiState>,
+    descriptor: Operation,
+    next_id: &mut u64,
+) -> Result<OperationUiState> {
+    let (id, expanded, previous_children) = match previous {
+        Some(row) => (row.id, row.expanded, row.children.as_slice()),
+        None => (allocate_id(next_id)?, true, &[][..]),
+    };
+    let mut children = Vec::new();
+    if descriptor.kind == OpKind::Group
+        && let Some(value) = descriptor.params.get("operations")
+        && let Ok(operations) = Vec::<Operation>::deserialize(value)
+    {
+        // Read the child list directly from the descriptor value. Route validation
+        // reports malformed lists separately, so they may have no UI rows here.
+        children = reconcile_operation_list(previous_children, operations.into_iter(), next_id)?;
+    }
+    Ok(OperationUiState {
+        id,
+        expanded,
+        descriptor,
+        children,
+    })
+}
+
+fn copy_operation_list(
+    operations: &[OperationUiState],
+    next_id: &mut u64,
+) -> Result<Vec<OperationUiState>> {
+    operations
+        .iter()
+        .map(|operation| {
+            let id = allocate_id(next_id)?;
+            let mut descriptor = operation.descriptor.clone();
+            canonicalize_operation(&mut descriptor);
+            Ok(OperationUiState {
+                id,
+                expanded: operation.expanded,
+                descriptor,
+                children: copy_operation_list(&operation.children, next_id)?,
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OperationScope<'a> {
+    Point(&'a str, PointUiKey),
+    Group(&'a str),
 }
 
 impl ManagerUiState {
@@ -199,32 +286,82 @@ impl ManagerUiState {
             .find(|point| point.key == key)
     }
 
-    /// Allocate a global stable identity. The caller may change `expanded` before
-    /// insertion. Exhaustion is reported without modifying the state.
-    pub fn fresh_operation(&mut self, descriptor: &Operation) -> Result<OperationUiState> {
+    /// Find an identity in any route point or shared group, including descendants.
+    pub fn operation(&self, id: u64) -> Option<&OperationUiState> {
+        self.operations_except(None)
+            .find(|operation| operation.id == id)
+    }
+
+    fn operation_lists(&self) -> impl Iterator<Item = (OperationScope<'_>, &[OperationUiState])> {
+        self.routes
+            .iter()
+            .flat_map(|(route, points)| {
+                points.iter().map(move |point| {
+                    (
+                        OperationScope::Point(route, point.key),
+                        point.operations.as_slice(),
+                    )
+                })
+            })
+            .chain(
+                self.groups
+                    .iter()
+                    .map(|(id, operations)| (OperationScope::Group(id), operations.as_slice())),
+            )
+    }
+
+    fn operations_except<'a>(
+        &'a self,
+        excluded: Option<OperationScope<'a>>,
+    ) -> impl Iterator<Item = &'a OperationUiState> {
+        self.operation_lists()
+            .filter(move |(scope, _)| Some(*scope) != excluded)
+            .flat_map(|(_, operations)| operations_in_tree(operations))
+    }
+
+    fn allocate_operations<T>(
+        &mut self,
+        detached: &[OperationUiState],
+        build: impl FnOnce(&mut u64) -> Result<T>,
+    ) -> Result<T> {
         let maximum = self
-            .routes
-            .values()
-            .flatten()
-            .flat_map(|point| &point.operations)
+            .operations_except(None)
+            .chain(operations_in_tree(detached))
             .map(|operation| operation.id)
             .max()
             .unwrap_or(0);
-        let id = self
-            .next_id
-            .max(maximum.checked_add(1).context("动作界面身份已耗尽")?);
-        let next = id.checked_add(1).context("动作界面身份已耗尽")?;
-        self.next_id = next;
-        Ok(OperationUiState {
-            id,
-            expanded: true,
-            descriptor: canonical_operation(descriptor),
+        let start = self.next_id.max(maximum.saturating_add(1));
+        let mut next_id = start;
+        let result = build(&mut next_id)?;
+        if next_id != start {
+            self.next_id = next_id;
+        }
+        Ok(result)
+    }
+
+    /// Allocate a global stable identity, including identities for a group's
+    /// descendants. Exhaustion is reported without modifying the state.
+    pub fn fresh_operation(&mut self, descriptor: &Operation) -> Result<OperationUiState> {
+        let mut descriptor = descriptor.clone();
+        canonicalize_operation(&mut descriptor);
+        self.allocate_operations(&[], |next_id| {
+            reconcile_operation(None, descriptor, next_id)
         })
     }
 
-    /// Exact descriptor matching consumes stored duplicates from left to right.
-    /// Unmatched operations receive fresh identities and start expanded. This
-    /// returns a detached editable vector; call `put_point` after editing it.
+    /// Exact descriptor matching consumes stored duplicates from left to right
+    /// at each level. Unmatched actions start expanded with fresh identities.
+    /// The result is detached until stored with `put_point` or `put_group`.
+    pub fn reconcile_operations(
+        &mut self,
+        previous: &[OperationUiState],
+        operations: &[Operation],
+    ) -> Result<Vec<OperationUiState>> {
+        self.allocate_operations(previous, |next_id| {
+            reconcile_operation_list(previous, operations.iter().cloned(), next_id)
+        })
+    }
+
     pub fn reconcile_point(
         &mut self,
         route: &str,
@@ -237,25 +374,30 @@ impl ManagerUiState {
             .point(route, key)
             .map(|point| point.operations.clone())
             .unwrap_or_default();
-        let mut consumed = vec![false; previous.len()];
-        // Work on a copy so allocation failure never partially advances this state.
-        let mut working = self.clone();
-        let mut result = Vec::with_capacity(operations.len());
-        for operation in operations {
-            let descriptor = canonical_operation(operation);
-            if let Some(index) = previous
-                .iter()
-                .enumerate()
-                .position(|(index, stored)| !consumed[index] && stored.descriptor == descriptor)
-            {
-                consumed[index] = true;
-                result.push(previous[index].clone());
-            } else {
-                result.push(working.fresh_operation(&descriptor)?);
-            }
+        self.reconcile_operations(&previous, operations)
+    }
+
+    fn prepare_operations(
+        &mut self,
+        scope: OperationScope<'_>,
+        operations: &mut [OperationUiState],
+    ) -> Result<()> {
+        let mut identities: HashSet<_> = self
+            .operations_except(Some(scope))
+            .map(|operation| operation.id)
+            .collect();
+        let mut maximum = 0;
+        for operation in operations_in_tree(operations) {
+            ensure!(
+                operation.id != 0 && identities.insert(operation.id),
+                "动作界面身份为零或重复"
+            );
+            ensure!(operation.id < u64::MAX, "动作界面身份已耗尽");
+            maximum = maximum.max(operation.id);
         }
-        self.next_id = working.next_id;
-        Ok(result)
+        canonicalize_operations(operations);
+        self.next_id = self.next_id.max(maximum + 1);
+        Ok(())
     }
 
     /// Replace one point while retaining the vector's order and identities.
@@ -265,35 +407,11 @@ impl ManagerUiState {
         &mut self,
         route: &str,
         key: PointUiKey,
-        operations: Vec<OperationUiState>,
+        mut operations: Vec<OperationUiState>,
     ) -> Result<()> {
         let route = normalize_relative_key(route)?;
         ensure!(key.id != 0, "点位界面 ID 必须非零");
-        let mut identities = HashSet::new();
-        for (name, points) in &self.routes {
-            for point in points {
-                if name != &route || point.key != key {
-                    identities.extend(point.operations.iter().map(|operation| operation.id));
-                }
-            }
-        }
-        for operation in &operations {
-            ensure!(
-                operation.id != 0 && identities.insert(operation.id),
-                "动作界面身份为零或重复"
-            );
-            ensure!(operation.id < u64::MAX, "动作界面身份已耗尽");
-        }
-        let operations: Vec<_> = operations
-            .into_iter()
-            .map(|mut operation| {
-                operation.descriptor = canonical_operation(&operation.descriptor);
-                operation
-            })
-            .collect();
-        if let Some(maximum) = operations.iter().map(|operation| operation.id).max() {
-            self.next_id = self.next_id.max(maximum + 1);
-        }
+        self.prepare_operations(OperationScope::Point(&route, key), &mut operations)?;
         let points = self.routes.entry(route).or_default();
         if let Some(point) = points.iter_mut().find(|point| point.key == key) {
             point.operations = operations;
@@ -304,20 +422,22 @@ impl ManagerUiState {
         Ok(())
     }
 
-    /// Copy presentation choices, but allocate independent action identities.
+    /// Replace one shared group's operation states under its exact library ID.
+    pub fn put_group(&mut self, id: &str, mut operations: Vec<OperationUiState>) -> Result<()> {
+        self.prepare_operations(OperationScope::Group(id), &mut operations)?;
+        self.groups.insert(id.to_owned(), operations);
+        Ok(())
+    }
+
+    /// Copy presentation choices while allocating independent identities for the
+    /// entire operation tree.
     pub fn copy_operations(
         &mut self,
         operations: &[OperationUiState],
     ) -> Result<Vec<OperationUiState>> {
-        let mut working = self.clone();
-        let mut result = Vec::with_capacity(operations.len());
-        for operation in operations {
-            let mut copied = working.fresh_operation(&operation.descriptor)?;
-            copied.expanded = operation.expanded;
-            result.push(copied);
-        }
-        self.next_id = working.next_id;
-        Ok(result)
+        self.allocate_operations(operations, |next_id| {
+            copy_operation_list(operations, next_id)
+        })
     }
 
     pub fn remove_point(&mut self, route: &str, key: &PointUiKey) {
@@ -338,7 +458,6 @@ impl ManagerUiState {
         ensure!(self.format == FORMAT, "不支持的管理器界面状态版本");
         ensure!(self.next_id != 0, "动作界面身份计数必须非零");
         let mut routes = HashSet::new();
-        let mut identities = HashSet::new();
         for (route, points) in &self.routes {
             ensure!(
                 routes.insert(normalize_relative_key(route)?),
@@ -350,19 +469,20 @@ impl ManagerUiState {
                     point.key.id != 0 && keys.insert(point.key),
                     "管理器界面状态包含无效或重复点位键"
                 );
-                for operation in &point.operations {
-                    ensure!(
-                        operation.id != 0 && identities.insert(operation.id),
-                        "动作界面身份为零或重复"
-                    );
-                    ensure!(operation.id < self.next_id, "动作界面身份计数无效");
-                    ensure!(
-                        !operation.descriptor.params.contains_key("type")
-                            && !operation.descriptor.params.contains_key("name"),
-                        "动作描述包含保留参数名"
-                    );
-                }
             }
+        }
+        let mut identities = HashSet::new();
+        for operation in self.operations_except(None) {
+            ensure!(
+                operation.id != 0 && identities.insert(operation.id),
+                "动作界面身份为零或重复"
+            );
+            ensure!(operation.id < self.next_id, "动作界面身份计数无效");
+            ensure!(
+                !operation.descriptor.params.contains_key("type")
+                    && !operation.descriptor.params.contains_key("name"),
+                "动作描述包含保留参数名"
+            );
         }
         Ok(())
     }
@@ -372,14 +492,15 @@ impl ManagerUiState {
         let mut routes = BTreeMap::new();
         for (route, mut points) in std::mem::take(&mut self.routes) {
             for point in &mut points {
-                for operation in &mut point.operations {
-                    operation.descriptor = canonical_operation(&operation.descriptor);
-                }
+                canonicalize_operations(&mut point.operations);
             }
             points.sort_by_key(|point| point.key);
             routes.insert(normalize_relative_key(&route)?, points);
         }
         self.routes = routes;
+        for operations in self.groups.values_mut() {
+            canonicalize_operations(operations);
+        }
         Ok(())
     }
 

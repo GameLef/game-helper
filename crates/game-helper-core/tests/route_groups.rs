@@ -1,5 +1,5 @@
 use game_helper_core::route::{
-    ActionGroup, OpKind, Operation, Route, SharedLibrary, VariableKind, field_kind,
+    ActionGroup, OpKind, Operation, Route, RouteReference, SharedLibrary, VariableKind, field_kind,
 };
 use serde_json::{Value, json};
 
@@ -26,6 +26,51 @@ fn ops_json(route: &Route) -> Value {
 }
 fn open() -> Value {
     json!({"type":"group_ref","groupId":"open","arguments":{"d":{"var":"delay"}}})
+}
+
+#[test]
+fn finds_references_in_disabled_nested_steps_of_an_unsaved_draft() {
+    use RouteReference::*;
+    let mut draft = Route::draft("尚未填写目标窗口");
+    draft.points = route(json!([
+        {"type":"group","enabled":false,"parameters":[
+            {"id":"delay","name":"同 ID 参数","kind":"duration","value":{"global":"default-delay"}}
+        ],"operations":[
+            {"type":"wait","ms":{"param":"delay"}},
+            {"type":"wait","ms":{"global":"delay"}},
+            {"type":"group_ref","groupId":"open","arguments":{"d":{"var":"local-delay"},"global":123}}
+        ]},
+        {"type":"group_ref","groupId":"center"}
+    ])).points;
+
+    for reference in [
+        GlobalVariable("default-delay"),
+        GlobalVariable("delay"),
+        RouteVariable("local-delay"),
+        SharedGroup("open"),
+        SharedGroupArgument {
+            group: "open",
+            parameter: "d",
+        },
+    ] {
+        assert_eq!(draft.first_reference(reference).unwrap().id, 8);
+    }
+    for reference in [
+        RouteVariable("delay"),
+        GlobalVariable("local-delay"),
+        GlobalVariable("global"),
+        SharedGroup("delay"),
+        SharedGroupArgument {
+            group: "center",
+            parameter: "d",
+        },
+        SharedGroupArgument {
+            group: "open",
+            parameter: "delay",
+        },
+    ] {
+        assert!(draft.first_reference(reference).is_none());
+    }
 }
 
 #[test]
