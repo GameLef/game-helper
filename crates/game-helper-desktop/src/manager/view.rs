@@ -1103,7 +1103,11 @@ impl Manager {
                     ),
             );
         if operation.expanded {
-            panel = panel.child(
+            let mut details = column().gap_3();
+            if self.definition_steps_open() {
+                details = details.p_3().rounded(px(6.)).bg(color(CANVAS));
+            }
+            details = details.child(
                 column().gap_1().child(muted("动作名称（可选）")).child(
                     Input::new(&operation.name)
                         .accessibility_id(format!("operation-{index}-name"))
@@ -1114,7 +1118,7 @@ impl Manager {
             );
             let mut fields = row().items_start().flex_wrap().gap_3();
             if matches!(operation.kind, OpKind::Group | OpKind::GroupRef) {
-                panel = panel.child(self.group_detail(index, &operation.descriptor, cx));
+                details = details.child(self.group_detail(index, &operation.descriptor, cx));
                 for param in self.group_parameters(&operation.descriptor) {
                     let input = operation
                         .fields
@@ -1144,9 +1148,9 @@ impl Manager {
                     ));
                 }
             }
-            panel = panel.child(fields);
+            details = details.child(fields);
             if operation.kind == OpKind::DragNative {
-                panel = panel
+                details = details
                     .child(muted("速度为整数：0 瞬移，数值越大越慢；非毫秒时长。"))
                     .child(muted(
                         "预拖动默认 16 物理像素、速度 10、移动后等待 80 ms；距离为 0 恢复直接拖动。",
@@ -1156,6 +1160,7 @@ impl Manager {
                     ))
                     .child(muted("急停会在本次原生移动返回后停止后续动作。"));
             }
+            panel = panel.child(details);
         }
         if let Some(indicator) = self.operation_drop_indicator(index) {
             panel = panel.child(
@@ -1450,6 +1455,8 @@ impl Manager {
                             false,
                             cx,
                         )
+                        .accessibility_id("action-catalog")
+                        .track_focus(&self.catalog.launch_focus)
                         .small()
                         .h(px(28.)),
                     )
@@ -1833,7 +1840,7 @@ impl Manager {
                 .label(*label)
                 .disabled(self.controls_busy())
                 .on_click(cx.listener(move |v, _, w, cx| v.action(action.clone(), w, cx)));
-            if *label == "取消" {
+            if matches!(*label, "取消" | "继续编辑") {
                 button = button.ghost().track_focus(&self.confirmation_focus);
             } else if *label == "确认删除" {
                 button = button.danger();

@@ -94,35 +94,41 @@ impl Manager {
                         false,
                         cx,
                     )
+                    .accessibility_id("steps-back")
                     .small()
                     .ghost(),
                 )
                 .child(muted(lineage));
+        } else if let Some(focus) = self.steps.definition_back_focus() {
+            bar = bar.child(
+                self.button(
+                    "return-group-steps",
+                    "返回动作组库",
+                    Action::Step(StepAction::FinishDefinition(false)),
+                    false,
+                    cx,
+                )
+                .accessibility_id("return-group-steps")
+                .track_focus(focus)
+                .small()
+                .ghost(),
+            );
         }
         if self.steps.definition.is_some() {
-            bar = bar
-                .child(
-                    self.button(
-                        "save-group-steps",
-                        "保存组定义",
-                        Action::Step(StepAction::FinishDefinition(true)),
-                        false,
-                        cx,
-                    )
-                    .small()
-                    .primary(),
+            bar = bar.child(div().flex_1()).child(
+                self.button(
+                    "save-group-steps",
+                    "保存组定义",
+                    Action::Step(StepAction::FinishDefinition(true)),
+                    false,
+                    cx,
                 )
-                .child(
-                    self.button(
-                        "cancel-group-steps",
-                        "取消编辑",
-                        Action::Step(StepAction::FinishDefinition(false)),
-                        false,
-                        cx,
-                    )
-                    .small()
-                    .ghost(),
-                );
+                .accessibility_id("save-group-steps")
+                .small()
+                .primary()
+                .border_1()
+                .border_color(color(EMPHASIS)),
+            );
         }
         Some(bar)
     }

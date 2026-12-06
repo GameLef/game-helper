@@ -2,11 +2,14 @@
 use super::*;
 use crate::workspace_theme::*;
 use game_helper_core::route::{ActionGroup, Variable, VariableKind, new_id};
-use gpui_kit::component::{Selectable, Sizable, input::Input};
-use gpui_kit::{
-    FontWeight, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
+use gpui_kit::component::{
+    IndexPath, Selectable, Sizable, button::ButtonVariants, input::Input, select::Select,
+    tooltip::Tooltip,
 };
-use serde_json::Value;
+use gpui_kit::{
+    Div, FontWeight, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
+};
+use serde_json::{Value, json};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Section {
@@ -19,11 +22,10 @@ pub(super) enum Section {
 #[derive(Clone)]
 pub(super) enum CatalogAction {
     Open(Section),
-    Close,
+    Back,
     Edit(Option<String>),
     Kind(VariableKind),
     Save,
-    Cancel,
     Toggle(String),
     Copy(String),
     Steps(String),
@@ -35,7 +37,14 @@ pub(super) struct Catalog {
     id: Option<String>,
     name: Entity<InputState>,
     value: Entity<InputState>,
+    choice: Option<Entity<SelectState<Vec<ParameterChoice>>>>,
     kind: VariableKind,
+    list_scroll: ScrollHandle,
+    parameter_scroll: ScrollHandle,
+    form_scroll: ScrollHandle,
+    back_focus: FocusHandle,
+    add_focus: FocusHandle,
+    pub(super) launch_focus: FocusHandle,
 }
 
 const KINDS: [(VariableKind, &str); 7] = [
@@ -59,6 +68,36 @@ fn literal(value: &Value) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
+fn variable_choices(kind: VariableKind) -> Option<Vec<ParameterChoice>> {
+    match kind {
+        VariableKind::Button => parameter_choices("button"),
+        VariableKind::Bool => Some(vec![
+            ParameterChoice {
+                label: "否".into(),
+                value: json!(false),
+            },
+            ParameterChoice {
+                label: "是".into(),
+                value: json!(true),
+            },
+        ]),
+        _ => None,
+    }
+}
+
+fn display_variable_value(variable: &Variable) -> String {
+    variable_choices(variable.kind)
+        .and_then(|choices| {
+            choices
+                .into_iter()
+                .find(|choice| choice.value == variable.value)
+        })
+        .map_or_else(
+            || literal(&variable.value),
+            |choice| choice.label.to_string(),
+        )
+}
+
 impl Catalog {
     pub(super) fn new(w: &mut Window, cx: &mut Context<Manager>) -> Self {
         Self {
@@ -68,13 +107,43 @@ impl Catalog {
             kind: VariableKind::Position,
             name: cx.new(|cx| InputState::new(w, cx).placeholder("名称")),
             value: cx.new(|cx| InputState::new(w, cx).placeholder("预设值")),
+            choice: None,
+            list_scroll: ScrollHandle::new(),
+            parameter_scroll: ScrollHandle::new(),
+            form_scroll: ScrollHandle::new(),
+            back_focus: cx.focus_handle(),
+            add_focus: cx.focus_handle(),
+            launch_focus: cx.focus_handle(),
         }
+    }
+
+    fn set_value(
+        &mut self,
+        kind: VariableKind,
+        value: Value,
+        w: &mut Window,
+        cx: &mut Context<Manager>,
+    ) {
+        self.kind = kind;
+        self.choice = variable_choices(kind).map(|choices| {
+            let selected = choices.iter().position(|choice| choice.value == value);
+            cx.new(|cx| SelectState::new(choices, selected.map(IndexPath::new), w, cx))
+        });
+        if self.choice.is_none() {
+            self.value
+                .update(cx, |s, cx| s.set_value(literal(&value), w, cx));
+        }
+    }
+
+    fn finish_edit(&mut self) {
+        self.editing = false;
+        self.id = None;
+        self.choice = None;
     }
 
     pub(super) fn close(&mut self) {
         self.section = None;
-        self.editing = false;
-        self.id = None;
+        self.finish_edit();
     }
 }
 
@@ -138,10 +207,21 @@ impl Manager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        self.publish_library(candidate, window, cx, |view, _, _| {
-            view.catalog.editing = false;
+        self.publish_library(candidate, window, cx, |view, window, cx| {
+            if view.catalog.editing {
+                view.finish_catalog_edit(window, cx);
+            }
             Ok(())
         })
+    }
+
+    fn finish_catalog_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.catalog.finish_edit();
+        self.catalog.add_focus.focus(window, cx);
+    }
+
+    pub(super) fn focus_catalog_back(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.catalog.back_focus.focus(window, cx);
     }
 
     fn catalog_group(&self, id: &str) -> Result<&ActionGroup> {
@@ -188,20 +268,32 @@ impl Manager {
                         "请先打开路线并切换到表单编辑"
                     );
                 }
-                self.catalog.close();
+                self.catalog.finish_edit();
+                if matches!(to, Section::Parameters(_)) {
+                    self.catalog.parameter_scroll = ScrollHandle::new();
+                } else if self.catalog.section.as_ref() != Some(&to) {
+                    self.catalog.list_scroll = ScrollHandle::new();
+                }
                 self.catalog.section = Some(to);
+                self.focus_catalog_back(w, cx);
             }
-            CatalogAction::Close => {
-                self.catalog.close();
-                self.sync_steps(w, cx);
+            CatalogAction::Back => {
+                if self.catalog.editing {
+                    self.finish_catalog_edit(w, cx);
+                } else if matches!(section, Section::Parameters(_)) {
+                    self.catalog.section = Some(Section::Groups);
+                    self.focus_catalog_back(w, cx);
+                } else {
+                    self.catalog.close();
+                    self.catalog.launch_focus.focus(w, cx);
+                }
             }
-            CatalogAction::Cancel => self.catalog.editing = false,
             CatalogAction::Edit(id) => {
                 let (name, kind, value) = match &id {
                     Some(id) if section == Section::Groups => (
                         self.catalog_group(id)?.name.clone(),
                         VariableKind::Position,
-                        String::new(),
+                        Value::Null,
                     ),
                     Some(id) => {
                         let var = self
@@ -209,31 +301,28 @@ impl Manager {
                             .iter()
                             .find(|v| v.id == *id)
                             .context("变量已不存在")?;
-                        (var.name.clone(), var.kind, literal(&var.value))
+                        (var.name.clone(), var.kind, var.value.clone())
                     }
                     None => (
                         String::new(),
                         VariableKind::Position,
-                        literal(&VariableKind::Position.default_value()),
+                        VariableKind::Position.default_value(),
                     ),
                 };
                 self.catalog
                     .name
                     .update(cx, |s, cx| s.set_value(name, w, cx));
-                self.catalog
-                    .value
-                    .update(cx, |s, cx| s.set_value(value, w, cx));
-                self.catalog.kind = kind;
+                if section != Section::Groups {
+                    self.catalog.set_value(kind, value, w, cx);
+                }
                 self.catalog.id = id;
                 self.catalog.editing = true;
+                self.catalog.form_scroll = ScrollHandle::new();
                 self.catalog.name.read(cx).focus_handle(cx).focus(w, cx);
             }
             CatalogAction::Kind(kind) => {
                 if self.catalog.kind != kind {
-                    self.catalog.kind = kind;
-                    self.catalog.value.update(cx, |s, cx| {
-                        s.set_value(literal(&kind.default_value()), w, cx)
-                    });
+                    self.catalog.set_value(kind, kind.default_value(), w, cx);
                 }
             }
             CatalogAction::Save => {
@@ -259,11 +348,20 @@ impl Manager {
                     return self.save_catalog(next, w, cx);
                 } else {
                     let kind = self.catalog.kind;
-                    let text = self.catalog.value.read(cx).value().trim().to_owned();
-                    let value = match kind {
-                        VariableKind::Key | VariableKind::Button => Value::String(text),
-                        _ => serde_json::from_str(&text)
-                            .context("请输入该类型的有效值，例如坐标 [0.5, 0.5]")?,
+                    let value = if let Some(choice) = &self.catalog.choice {
+                        choice
+                            .read(cx)
+                            .selected_value()
+                            .cloned()
+                            .context("请选择值")?
+                    } else {
+                        let text = self.catalog.value.read(cx).value().trim().to_owned();
+                        if kind == VariableKind::Key {
+                            Value::String(text)
+                        } else {
+                            serde_json::from_str(&text)
+                                .context("请输入该类型的有效值，例如坐标 [0.5, 0.5]")?
+                        }
                     };
                     let variable = Variable {
                         id: self.catalog.id.clone().unwrap_or_else(|| new_id("var")),
@@ -309,7 +407,7 @@ impl Manager {
                         Section::Groups => unreachable!(),
                     }
                 }
-                self.catalog.editing = false;
+                self.finish_catalog_edit(w, cx);
             }
             CatalogAction::Toggle(id) => {
                 let mut next = self.library.value.clone();
@@ -336,7 +434,6 @@ impl Manager {
             }
             CatalogAction::Steps(id) => {
                 self.open_definition_steps(id, w, cx)?;
-                self.catalog.close();
             }
         }
         Ok(())
@@ -348,195 +445,512 @@ impl Manager {
 
     pub(super) fn catalog_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let section = self.catalog.section.as_ref().expect("当前资源页");
-        let button = |id: String, label: &str, action: CatalogAction| {
-            self.button(id, label.to_owned(), Action::Catalog(action), false, cx)
-                .small()
+        let editing = self.catalog.editing;
+        let group = matches!(section, Section::Groups);
+        let parameters = matches!(section, Section::Parameters(_));
+        let list_title = match section {
+            Section::Groups => "动作组库",
+            Section::Global => "全局变量",
+            Section::Route => "路线变量",
+            Section::Parameters(_) => "组参数",
         };
-        let group_mode = *section == Section::Groups;
-        let mut tabs = div().flex().flex_wrap().items_center().gap_2();
-        for (i, (tab, name)) in [
-            (Section::Groups, "动作组库"),
-            (Section::Global, "全局变量"),
-            (Section::Route, "路线变量"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let disabled = tab == Section::Route
-                && !self
-                    .document
-                    .as_ref()
-                    .is_some_and(|d| d.mode() == EditMode::Form);
-            tabs = tabs.child(
-                button(
-                    format!("catalog-tab-{i}"),
-                    name,
-                    CatalogAction::Open(tab.clone()),
-                )
-                .selected(*section == tab)
-                .disabled(disabled),
-            );
-        }
-        tabs = tabs.child(div().flex_1()).child(button(
-            "catalog-close".into(),
-            "返回",
-            CatalogAction::Close,
-        ));
-        let title = match section {
-            Section::Groups => "共享动作组".to_owned(),
-            Section::Global => "全局变量".to_owned(),
-            Section::Route => "当前路线的变量".to_owned(),
-            Section::Parameters(id) => format!(
-                "{} · 组参数",
-                self.catalog_group(id).map_or("动作组", |g| g.name.as_str())
-            ),
+        let add_label = if group {
+            "新建动作组"
+        } else if parameters {
+            "添加参数"
+        } else {
+            "添加变量"
         };
-        let mut content = div()
-            .id("catalog-items")
-            .flex()
-            .flex_col()
-            .gap_2()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll();
-        if self.catalog.editing {
-            content = content.child(div().child("名称")).child(
-                Input::new(&self.catalog.name)
-                    .disabled(self.controls_busy())
-                    .accessibility_id("catalog-name")
-                    .aria_label("名称"),
-            );
-            if !group_mode {
-                let mut types = div().flex().flex_wrap().gap_2();
-                for (i, (kind, label)) in KINDS.into_iter().enumerate() {
-                    types = types.child(
-                        button(
-                            format!("catalog-kind-{i}"),
-                            label,
-                            CatalogAction::Kind(kind),
-                        )
-                        .selected(self.catalog.kind == kind),
-                    );
-                }
-                let label = if matches!(section, Section::Parameters(_)) {
-                    "默认值"
-                } else {
-                    "预设值"
-                };
-                content = content.child(types).child(label).child(
-                    Input::new(&self.catalog.value)
-                        .disabled(self.controls_busy())
-                        .accessibility_id("catalog-value")
-                        .aria_label(label),
+        let title = if !editing || self.catalog.id.is_none() {
+            if editing { add_label } else { list_title }
+        } else if group {
+            "重命名动作组"
+        } else if parameters {
+            "编辑参数"
+        } else {
+            "编辑变量"
+        };
+        let back_label = if editing {
+            match section {
+                Section::Groups => "返回动作组库",
+                Section::Global => "返回全局变量",
+                Section::Route => "返回路线变量",
+                Section::Parameters(_) => "返回组参数",
+            }
+        } else if parameters {
+            "返回动作组库"
+        } else {
+            "返回主界面"
+        };
+        let back = self
+            .catalog_button("catalog-back", back_label, CatalogAction::Back, cx)
+            .track_focus(&self.catalog.back_focus)
+            .ghost();
+        let mut navigation = div().flex().flex_wrap().items_center().gap_2().child(back);
+        if !parameters && !editing {
+            navigation = navigation.child(div().flex_1());
+            for (i, (tab, label)) in [
+                (Section::Groups, "动作组库"),
+                (Section::Global, "全局变量"),
+                (Section::Route, "路线变量"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let disabled = tab == Section::Route
+                    && !self
+                        .document
+                        .as_ref()
+                        .is_some_and(|d| d.mode() == EditMode::Form);
+                let id = format!("catalog-tab-{i}");
+                navigation = navigation.child(
+                    self.button(
+                        id.clone(),
+                        label,
+                        Action::Catalog(CatalogAction::Open(tab.clone())),
+                        disabled,
+                        cx,
+                    )
+                    .accessibility_id(id)
+                    .small()
+                    .selected(*section == tab),
                 );
             }
-            content = content.child(
+        }
+        let variables = (!group).then(|| self.catalog_variables(section).unwrap_or_default());
+        let context = match section {
+            Section::Parameters(id) => self.catalog_group(id).ok().map(|g| g.name.clone()),
+            _ if editing => Some(list_title.to_owned()),
+            _ => None,
+        };
+        let count = if group {
+            self.library.value.groups.len()
+        } else {
+            variables.unwrap_or_default().len()
+        };
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .flex_shrink_0()
+            .px_5()
+            .py_3()
+            .bg(color(SURFACE))
+            .border_b_1()
+            .border_color(color(BORDER))
+            .child(navigation)
+            .child(
                 div()
                     .flex()
-                    .gap_2()
-                    .child(button("catalog-save".into(), "保存", CatalogAction::Save))
-                    .child(button(
-                        "catalog-cancel".into(),
-                        "取消",
-                        CatalogAction::Cancel,
-                    )),
-            );
-        } else {
-            let add_label = if group_mode {
-                "新建动作组"
-            } else if matches!(section, Section::Parameters(_)) {
-                "添加参数"
-            } else {
-                "添加变量"
-            };
-            content = content.child(div().child(button(
-                "catalog-add".into(),
-                add_label,
-                CatalogAction::Edit(None),
-            )));
-            if group_mode {
-                for (i, group) in self.library.value.groups.iter().enumerate() {
-                    let id = &group.id;
-                    let row = div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .py_1()
-                        .child(div().min_w(px(130.)).flex_1().child(format!(
-                            "{} · {} 步",
-                            group.name,
-                            group.operations.len()
-                        )))
-                        .child(button(
-                            format!("group-enabled-{i}"),
-                            if group.enabled {
-                                "已启用"
-                            } else {
-                                "已禁用"
-                            },
-                            CatalogAction::Toggle(id.clone()),
-                        ))
-                        .child(button(
-                            format!("group-steps-{i}"),
-                            "编辑步骤",
-                            CatalogAction::Steps(id.clone()),
-                        ))
-                        .child(button(
-                            format!("group-args-{i}"),
-                            "组参数",
-                            CatalogAction::Open(Section::Parameters(id.clone())),
-                        ))
-                        .child(button(
-                            format!("group-rename-{i}"),
-                            "改名",
-                            CatalogAction::Edit(Some(id.clone())),
-                        ))
-                        .child(button(
-                            format!("group-copy-{i}"),
-                            "复制",
-                            CatalogAction::Copy(id.clone()),
-                        ));
-                    content = content.child(row);
-                }
-            } else if let Ok(vars) = self.catalog_variables(section) {
-                for (i, var) in vars.iter().enumerate() {
-                    content = content.child(
+                    .items_center()
+                    .gap_3()
+                    .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .gap_2()
-                            .py_1()
-                            .child(div().flex_1().child(format!(
-                                "{} · {} · {}",
-                                var.name,
-                                kind_name(var.kind),
-                                literal(&var.value)
-                            )))
-                            .child(button(
-                                format!("var-edit-{i}"),
-                                "编辑",
-                                CatalogAction::Edit(Some(var.id.clone())),
-                            )),
-                    );
-                }
-            }
-        }
-        div()
+                            .flex_col()
+                            .gap_1()
+                            .children(context.map(|name| {
+                                catalog_text("catalog-context", name)
+                                    .text_size(px(12.))
+                                    .text_color(color(MUTED))
+                            }))
+                            .child(
+                                div()
+                                    .id("catalog-title")
+                                    .accessibility_id("catalog-title")
+                                    .role(gpui_kit::Role::Heading)
+                                    .aria_label(title)
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            ),
+                    )
+                    .children((!editing).then(|| {
+                        self.catalog_button("catalog-add", add_label, CatalogAction::Edit(None), cx)
+                            .track_focus(&self.catalog.add_focus)
+                            .primary()
+                            .border_1()
+                            .border_color(color(EMPHASIS))
+                    })),
+            );
+        let root = div()
             .id("catalog-panel")
             .size_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .bg(color(SURFACE))
+            .min_h_0()
+            .bg(color(CANVAS))
+            .child(header);
+        if editing {
+            root.child(self.catalog_form(section, cx))
+        } else {
+            let rows = if group {
+                self.catalog_group_rows(cx)
+            } else {
+                self.catalog_variable_rows(variables.unwrap_or_default(), cx)
+            };
+            let unit = if group {
+                "个动作组"
+            } else if parameters {
+                "个参数"
+            } else {
+                "个变量"
+            };
+            let scroll = if parameters {
+                &self.catalog.parameter_scroll
+            } else {
+                &self.catalog.list_scroll
+            };
+            let mut list = div()
+                .id("catalog-items")
+                .accessibility_id("catalog-items")
+                .role(gpui_kit::Role::Group)
+                .aria_label(list_title)
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .px_5()
+                .py_3()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(12.))
+                        .text_color(color(MUTED))
+                        .child(format!("{count} {unit}")),
+                );
+            if count == 0 {
+                let (title, detail) = if group {
+                    (
+                        "还没有动作组",
+                        "新建动作组后，可以编排步骤、定义参数，并在路线中复用。",
+                    )
+                } else if parameters {
+                    ("还没有组参数", "添加参数后，可以在组内的动作中引用它。")
+                } else {
+                    (
+                        "还没有变量",
+                        "添加变量后，可以在匹配类型的动作字段中引用它。",
+                    )
+                };
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .p_4()
+                        .rounded(px(8.))
+                        .bg(color(SURFACE))
+                        .border_1()
+                        .border_color(color(BORDER))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(color(MUTED))
+                                .child(detail),
+                        ),
+                );
+            }
+            root.child(list.children(rows))
+        }
+    }
+
+    fn catalog_button(
+        &self,
+        id: impl Into<SharedString>,
+        label: &'static str,
+        action: CatalogAction,
+        cx: &Context<Self>,
+    ) -> Button {
+        let id = id.into();
+        self.button(id.clone(), label, Action::Catalog(action), false, cx)
+            .accessibility_id(id)
+            .small()
+    }
+
+    fn catalog_form(&self, section: &Section, cx: &Context<Self>) -> Div {
+        let disabled = self.controls_busy() || self.confirmation.is_some();
+        let mut fields = div()
+            .w_full()
+            .max_w(px(600.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .flex_shrink_0()
             .p_4()
-            .child(tabs)
+            .bg(color(SURFACE))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color(BORDER))
+            .child(catalog_field(
+                "名称",
+                Input::new(&self.catalog.name)
+                    .w_full()
+                    .disabled(disabled)
+                    .accessibility_id("catalog-name")
+                    .aria_label("名称"),
+            ));
+        if *section != Section::Groups {
+            let mut types = div().flex().flex_wrap().gap_2();
+            for (i, (kind, label)) in KINDS.into_iter().enumerate() {
+                types = types.child(
+                    self.catalog_button(
+                        format!("catalog-kind-{i}"),
+                        label,
+                        CatalogAction::Kind(kind),
+                        cx,
+                    )
+                    .selected(self.catalog.kind == kind),
+                );
+            }
+            let label = if matches!(section, Section::Parameters(_)) {
+                "默认值"
+            } else {
+                "预设值"
+            };
+            let value = if let Some(state) = &self.catalog.choice {
+                Select::new(state)
+                    .id("catalog-value-choice")
+                    .accessibility_label(label)
+                    .w_full()
+                    .disabled(disabled)
+                    .into_any_element()
+            } else {
+                Input::new(&self.catalog.value)
+                    .w_full()
+                    .disabled(disabled)
+                    .accessibility_id("catalog-value")
+                    .aria_label(label)
+                    .into_any_element()
+            };
+            fields = fields
+                .child(catalog_field("类型", types))
+                .child(catalog_field(label, value));
+        }
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                // The scroll viewport clips painting. Leave room for all sides of the focus ring.
+                div()
+                    .id("catalog-form-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.catalog.form_scroll)
+                    .px_5()
+                    .py_4()
+                    .child(fields),
+            )
             .child(
                 div()
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .px_5()
+                    .py_3()
+                    .bg(color(SURFACE))
+                    .border_t_1()
+                    .border_color(color(BORDER))
+                    .child(
+                        self.catalog_button("catalog-save", "保存", CatalogAction::Save, cx)
+                            .primary()
+                            .border_1()
+                            .border_color(color(EMPHASIS)),
+                    )
+                    .child(
+                        self.catalog_button("catalog-cancel", "取消", CatalogAction::Back, cx)
+                            .ghost(),
+                    ),
             )
-            .child(content)
     }
+
+    fn catalog_group_rows(&self, cx: &Context<Self>) -> Vec<Div> {
+        self.library
+            .value
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(i, group)| {
+                let id = &group.id;
+                let state = if group.enabled {
+                    "已启用"
+                } else {
+                    "已禁用"
+                };
+                catalog_row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(155.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                catalog_text(format!("group-name-{i}"), group.name.clone())
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(div().text_size(px(12.)).text_color(color(MUTED)).child(
+                                format!(
+                                    "{} 步    {} 个参数",
+                                    group.operations.len(),
+                                    group.parameters.len()
+                                ),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(
+                                self.catalog_button(
+                                    format!("group-enabled-{i}"),
+                                    state,
+                                    CatalogAction::Toggle(id.clone()),
+                                    cx,
+                                )
+                                .ghost()
+                                .text_color(color(if group.enabled { SUCCESS } else { MUTED })),
+                            )
+                            .child(
+                                self.catalog_button(
+                                    format!("group-steps-{i}"),
+                                    "编辑步骤",
+                                    CatalogAction::Steps(id.clone()),
+                                    cx,
+                                )
+                                .secondary(),
+                            )
+                            .child(
+                                self.catalog_button(
+                                    format!("group-args-{i}"),
+                                    "组参数",
+                                    CatalogAction::Open(Section::Parameters(id.clone())),
+                                    cx,
+                                )
+                                .ghost(),
+                            )
+                            .child(
+                                self.catalog_button(
+                                    format!("group-rename-{i}"),
+                                    "重命名",
+                                    CatalogAction::Edit(Some(id.clone())),
+                                    cx,
+                                )
+                                .ghost(),
+                            )
+                            .child(
+                                self.catalog_button(
+                                    format!("group-copy-{i}"),
+                                    "复制",
+                                    CatalogAction::Copy(id.clone()),
+                                    cx,
+                                )
+                                .ghost(),
+                            ),
+                    )
+            })
+            .collect()
+    }
+
+    fn catalog_variable_rows(&self, variables: &[Variable], cx: &Context<Self>) -> Vec<Div> {
+        variables
+            .iter()
+            .enumerate()
+            .map(|(i, variable)| {
+                catalog_row()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .flex_1()
+                            .min_w(px(180.))
+                            .child(
+                                catalog_text(format!("var-name-{i}"), variable.name.clone())
+                                    .flex_1()
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.))
+                                    .text_size(px(12.))
+                                    .bg(color(SELECTED))
+                                    .text_color(color(EMPHASIS))
+                                    .child(kind_name(variable.kind)),
+                            )
+                            .child(
+                                catalog_text(
+                                    format!("var-value-{i}"),
+                                    display_variable_value(variable),
+                                )
+                                .flex_1()
+                                .text_color(color(MUTED)),
+                            ),
+                    )
+                    .child(
+                        self.catalog_button(
+                            format!("var-edit-{i}"),
+                            "编辑",
+                            CatalogAction::Edit(Some(variable.id.clone())),
+                            cx,
+                        )
+                        .ghost(),
+                    )
+            })
+            .collect()
+    }
+}
+
+fn catalog_field(label: &'static str, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .min_w_0()
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+        .child(control)
+}
+
+fn catalog_row() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_3()
+        .flex_shrink_0()
+        .w_full()
+        .px_4()
+        .py_2()
+        .rounded(px(6.))
+        .bg(color(SURFACE))
+        .border_1()
+        .border_color(color(BORDER))
+}
+
+fn catalog_text(id: impl Into<gpui_kit::ElementId>, value: String) -> gpui_kit::Stateful<Div> {
+    let tooltip = value.clone();
+    div()
+        .id(id)
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
+        .child(value)
 }

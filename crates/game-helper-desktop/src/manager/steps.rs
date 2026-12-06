@@ -23,6 +23,8 @@ pub(super) enum StepAction {
     Dismiss,
     SetValue(usize, String, Option<Value>),
     FinishDefinition(bool),
+    DiscardDefinition,
+    ResumeDefinition,
 }
 
 pub(super) struct GroupChooser {
@@ -45,9 +47,24 @@ pub(super) struct StepEditor {
     parameters: Vec<Variable>,
     pub(super) chooser: Option<GroupChooser>,
     pub(super) pack: Option<PackDraft>,
+    definition_session: Option<Box<DefinitionSession>>,
+}
+
+struct DefinitionSession {
+    dirty: bool,
+    working_steps: StepEditor,
+    working_fields: Vec<OperationFields>,
+    working_subscriptions: Vec<Subscription>,
+    working_scroll: ScrollHandle,
+    back_focus: FocusHandle,
 }
 
 impl StepEditor {
+    pub(super) fn definition_back_focus(&self) -> Option<&FocusHandle> {
+        self.definition_session
+            .as_ref()
+            .map(|session| &session.back_focus)
+    }
     pub(super) fn reset_context(&mut self) {
         *self = Self::default();
     }
@@ -199,9 +216,39 @@ impl Manager {
             .find(|g| g.id == id)
             .cloned()
             .context("共享动作组已不存在")?;
-        self.steps.reset_context();
+        self.cancel_list_drag(cx);
+        let session = DefinitionSession {
+            dirty: false,
+            working_steps: std::mem::take(&mut self.steps),
+            working_fields: std::mem::take(&mut self.operation_fields),
+            working_subscriptions: std::mem::take(&mut self.operation_subscriptions),
+            working_scroll: std::mem::replace(&mut self.operation_scroll, ScrollHandle::new()),
+            back_focus: cx.focus_handle(),
+        };
+        session.back_focus.focus(window, cx);
+        self.steps.definition_session = Some(Box::new(session));
         self.steps.definition = Some(group);
         self.sync_steps(window, cx);
+        Ok(())
+    }
+
+    fn leave_definition_steps(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let session = self
+            .steps
+            .definition_session
+            .take()
+            .context("请选择共享动作组")?;
+        self.cancel_list_drag(cx);
+        self.drag_epoch = self.drag_epoch.wrapping_add(1);
+        self.steps = session.working_steps;
+        self.operation_fields = session.working_fields;
+        self.operation_subscriptions = session.working_subscriptions;
+        self.operation_scroll = session.working_scroll;
+        self.focus_catalog_back(window, cx);
         Ok(())
     }
 
@@ -254,7 +301,9 @@ impl Manager {
     }
 
     fn mark_step_input(&mut self, cx: &mut Context<Self>) {
-        if self.steps.definition.is_none() {
+        if let Some(session) = &mut self.steps.definition_session {
+            session.dirty = true;
+        } else {
             self.form_pending = true;
         }
         cx.notify();
@@ -486,7 +535,28 @@ impl Manager {
                 return Ok(());
             }
             FinishDefinition(false) => {
-                self.sync_point(window, cx);
+                let session = self
+                    .steps
+                    .definition_session
+                    .as_ref()
+                    .context("请选择共享动作组")?;
+                if !session.dirty {
+                    return self.leave_definition_steps(window, cx);
+                }
+                self.confirmation = Some(Confirmation {
+                    message: "动作组步骤有未保存的修改。放弃修改并返回动作组库？".into(),
+                    choices: vec![
+                        ("放弃并返回", Action::Step(DiscardDefinition)),
+                        ("继续编辑", Action::Step(ResumeDefinition)),
+                    ],
+                });
+                return Ok(());
+            }
+            DiscardDefinition => return self.leave_definition_steps(window, cx),
+            ResumeDefinition => {
+                if let Some(focus) = self.steps.definition_back_focus() {
+                    focus.focus(window, cx);
+                }
                 return Ok(());
             }
             _ => {}
@@ -535,8 +605,7 @@ impl Manager {
                     .find(|g| g.id == group.id)
                     .context("共享组已不存在")? = group.clone();
                 return self.publish_library(library, window, cx, |view, window, cx| {
-                    view.sync_point(window, cx);
-                    Ok(())
+                    view.leave_definition_steps(window, cx)
                 });
             }
             Add(kind, position) => {
@@ -671,6 +740,9 @@ impl Manager {
         }
         let apply = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             view.commit_step_rows(rows)?;
+            if let Some(session) = &mut view.steps.definition_session {
+                session.dirty = true;
+            }
             view.steps.chooser = None;
             view.steps.pack = None;
             view.sync_steps(window, cx);
