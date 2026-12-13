@@ -44,6 +44,7 @@ pub struct Point {
 pub enum OpKind {
     Click,
     Key,
+    Tap,
     Press,
     Wheel,
     Drag,
@@ -55,7 +56,7 @@ pub enum OpKind {
     Group,
 }
 impl OpKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Click,
         Self::Key,
         Self::Press,
@@ -63,11 +64,13 @@ impl OpKind {
         Self::Drag,
         Self::Wait,
         Self::DragNative,
+        Self::Tap,
     ];
     pub fn label(self) -> &'static str {
         match self {
             Self::Click => "click",
             Self::Key => "key",
+            Self::Tap => "tap",
             Self::Press => "press",
             Self::Wheel => "wheel",
             Self::Drag => "drag",
@@ -93,6 +96,7 @@ impl Operation {
         let value = match kind {
             OpKind::Click => json!({"pos": anchor, "button": "left", "clicks": 1}),
             OpKind::Key => json!({"key": "w", "up": false}),
+            OpKind::Tap => json!({"key": "w"}),
             OpKind::Press => json!({"key": "w", "ms": 500}),
             OpKind::Wheel => json!({"delta": 1}),
             OpKind::Drag => json!({"from": anchor, "to": anchor, "duration": 200}),

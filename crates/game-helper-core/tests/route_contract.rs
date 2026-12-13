@@ -17,6 +17,7 @@ points:
       - {type: drag, from: [0.1, 0.1], to: [0.2, 0.2], duration: 150}
       - {type: wait, ms: 100}
       - {type: drag_native, from: [0.3, 0.4], to: [0.7, 0.8], speed: 12, jitter: 2}
+      - {type: tap, key: m}
   - id: 2
     name: 第二个点
 
@@ -39,7 +40,7 @@ fn load_valid() {
     assert_eq!(route.name, "测试路线");
     assert_eq!(route.points.len(), 2);
     assert_eq!(route.points[0].action_position(), [0.9, 0.9]);
-    assert_eq!(route.points[0].operations.len(), 7);
+    assert_eq!(route.points[0].operations.len(), 8);
     assert_eq!(route.points[0].operations[0].kind, OpKind::Click);
 }
 #[test]
@@ -259,7 +260,7 @@ fn new_actions_use_existing_spatial_coordinates_or_window_center() {
     assert_eq!(point.action_position(), [0.8, 0.9]);
 }
 #[test]
-fn drag_native_is_appended_and_uses_explicit_serde_name() {
+fn action_kinds_order_and_native_drag_serde_name() {
     assert_eq!(
         OpKind::ALL,
         [
@@ -270,6 +271,7 @@ fn drag_native_is_appended_and_uses_explicit_serde_name() {
             OpKind::Drag,
             OpKind::Wait,
             OpKind::DragNative,
+            OpKind::Tap,
         ]
     );
     assert_eq!(OpKind::DragNative.label(), "drag_native");
@@ -543,6 +545,7 @@ fn names_and_parameters_round_trip_for_all_action_kinds() {
         "重复名称",
         "重复名称",
         "原生拖动 🖱️",
+        "点按地图",
     ];
     assert_eq!(names.len(), OpKind::ALL.len());
     let baseline = Route::parse(VALID).unwrap();

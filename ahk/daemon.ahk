@@ -10,7 +10,10 @@ global DAEMON_Hotkeys := Map()       ; canonical identity -> {key, action, route
 global DAEMON_Routes := Map()
 global DAEMON_Paused := false
 global DAEMON_StopKey := ""
+global DAEMON_PointKeys := Map()
 global DAEMON_Cursors := Map()
+global DAEMON_Attempts := Map()
+global DAEMON_LastStepRoute := ""
 global DAEMON_RunPending := false
 global DAEMON_CaptureOwner := 0
 global DAEMON_CaptureOwnerPid := 0
@@ -85,6 +88,8 @@ DAEMON_HotkeyToAhk(input) {
 ; ~ and $ change registration behavior, not key identity. * remains distinct.
 DAEMON_Canonical(input) {
     text := StrLower(DAEMON_HotkeyToAhk(input))
+    if text = ""
+        return ""
     mods := Map(), wildcard := false, pos := 1
     while (pos < StrLen(text)) {
         ch := SubStr(text, pos, 1)
@@ -168,6 +173,8 @@ DAEMON_ModifierMatches(mask, wildcard, state) {
 }
 
 DAEMON_StopConflicts(identity, stopIdentity) {
+    if identity = "" || stopIdentity = ""
+        return false
     route := DAEMON_IdentityParts(identity), stop := DAEMON_IdentityParts(stopIdentity)
     if route.key != stop.key
         return false
@@ -218,25 +225,80 @@ DAEMON_BuildBindings(cfg, stopKey) {
     return winners
 }
 
-DAEMON_DisableSet(bindings, stopKey := "") {
+DAEMON_BuildPointKeys(cfg, bindings, stopKey) {
+    keys := Map()
+    identities := Map("全局急停", DAEMON_Canonical(stopKey))
+    hotkeys := cfg.Get("hotkeys", Map())
+    for setting in [
+        { field: "previousPoint", label: "前一个点位", offset: -1 },
+        { field: "nextPoint", label: "后一个点位", offset: 1 }
+    ] {
+        key := DAEMON_HotkeyToAhk(hotkeys.Get(setting.field, ""))
+        if key = ""
+            continue
+        identity := DAEMON_Canonical(key)
+        for label, other in identities {
+            if DAEMON_StopConflicts(identity, other)
+                throw ValueError(setting.label "与" label "的快捷键冲突")
+        }
+        for routeIdentity, binding in bindings {
+            if DAEMON_StopConflicts(identity, routeIdentity)
+                throw ValueError(setting.label "与路线「" binding.route "」的快捷键冲突")
+        }
+        identities[setting.label] := identity
+        if !InStr(key, "$")
+            key := "$" key
+        keys[setting.offset] := { key: key, mainKey: DAEMON_IdentityParts(identity).key }
+    }
+    return keys
+}
+
+DAEMON_DisableSet(bindings, pointKeys, stopKey) {
     for _, hk in bindings {
+        try Hotkey(hk.key, "Off")
+    }
+    for _, hk in pointKeys {
         try Hotkey(hk.key, "Off")
     }
     if (stopKey != "") {
         try Hotkey(stopKey, "Off")
+        try DAEMON_SetRunningStop(stopKey, false)
     }
 }
 
-DAEMON_RegisterSet(bindings, stopKey) {
-    ; Stop is never suppressed by either tray pause or a capture lease.
-    Hotkey(stopKey, EXE_StopAllHandler, "On")
-    for _, hk in bindings
-        Hotkey(hk.key, DAEMON_OnHotkey.Bind(hk.key, hk.route, hk.startAt),
-            DAEMON_Paused || DAEMON_CaptureOwner ? "Off" : "On")
+DAEMON_RunningStopActive(*) {
+    return EXE_Running
 }
 
-DAEMON_LoadAll() {
-    global DAEMON_Hotkeys, DAEMON_StopKey
+DAEMON_SetRunningStop(stopKey, enabled) {
+    if SubStr(DAEMON_Canonical(stopKey), 1, 1) = "*"
+        return
+    ; 回放按住 Shift 等修饰键时，急停仍需响应原来配置的主键。
+    HotIf(DAEMON_RunningStopActive)
+    try {
+        if enabled
+            Hotkey("*" stopKey, EXE_StopAllHandler, "On")
+        else
+            Hotkey("*" stopKey, "Off")
+    } finally {
+        HotIf()
+    }
+}
+
+DAEMON_RegisterSet(bindings, pointKeys, stopKey) {
+    if stopKey != "" {
+        Hotkey(stopKey, EXE_StopAllHandler, DAEMON_CaptureOwner ? "Off" : "On")
+        DAEMON_SetRunningStop(stopKey, true)
+    }
+    state := DAEMON_Paused || DAEMON_CaptureOwner ? "Off" : "On"
+    for _, hk in bindings
+        Hotkey(hk.key, DAEMON_OnHotkey.Bind(hk.key, hk.route, hk.startAt), state)
+    for offset, hk in pointKeys
+        Hotkey(hk.key, DAEMON_MoveCursor.Bind(offset, hk.mainKey), state " T1")
+}
+
+DAEMON_LoadAll(preserveCursor := false) {
+    global DAEMON_Hotkeys, DAEMON_PointKeys, DAEMON_StopKey, DAEMON_LastStepRoute
     if EXE_Running || DAEMON_RunPending
         return false
     try {
@@ -244,26 +306,32 @@ DAEMON_LoadAll() {
         stopKey := cfg.Has("hotkeys") && cfg["hotkeys"].Has("stopAll") ? cfg["hotkeys"]["stopAll"] : "F12"
         stopKey := DAEMON_HotkeyToAhk(stopKey)
         next := DAEMON_BuildBindings(cfg, stopKey)
+        nextPointKeys := DAEMON_BuildPointKeys(cfg, next, stopKey)
     } catch as e {
         EXE_Log("DAEMON reload rejected: " e.Message)
         return false
     }
     Critical("On")
-    previous := DAEMON_Hotkeys, previousStop := DAEMON_StopKey
-    DAEMON_DisableSet(previous, previousStop)
+    if EXE_Running || DAEMON_RunPending {
+        Critical("Off")
+        return false
+    }
+    previous := DAEMON_Hotkeys, previousPointKeys := DAEMON_PointKeys, previousStop := DAEMON_StopKey
+    DAEMON_DisableSet(previous, previousPointKeys, previousStop)
     try {
-        DAEMON_RegisterSet(next, stopKey)
+        DAEMON_RegisterSet(next, nextPointKeys, stopKey)
     } catch as e {
-        DAEMON_DisableSet(next, stopKey)
-        ; On first boot, keep the validated new stop key even if a route key fails.
-        try DAEMON_RegisterSet(previous, previousStop != "" ? previousStop : stopKey)
+        DAEMON_DisableSet(next, nextPointKeys, stopKey)
+        try DAEMON_RegisterSet(previous, previousPointKeys, previousStop)
         EXE_Log("DAEMON registration failed; previous hotkeys restored: " e.Message)
         Critical("Off")
         return false
     }
     DAEMON_Hotkeys := next
+    DAEMON_PointKeys := nextPointKeys
     DAEMON_StopKey := stopKey
-    EXE_Log("DAEMON registered " DAEMON_Hotkeys.Count " route hotkey(s); stopAll=" stopKey)
+    EXE_Log("DAEMON registered " DAEMON_Hotkeys.Count " route hotkey(s), "
+        DAEMON_PointKeys.Count " point hotkey(s); stopAll=" stopKey)
     DAEMON_Routes.Clear()
     cacheDir := ""
     try cacheDir := DAEMON_CacheDirectory()
@@ -273,10 +341,12 @@ DAEMON_LoadAll() {
             DAEMON_LoadRoute(name)
         }
     }
-    ; Capture is temporary: neither begin/end nor reload while capturing resets
-    ; progress. Normal explicit reload retains the existing reset behavior.
-    if !DAEMON_CaptureOwner
+    ; 保存全局快捷键和录制期间的重载保留单步位置。
+    if !preserveCursor && !DAEMON_CaptureOwner {
         DAEMON_Cursors.Clear()
+        DAEMON_Attempts.Clear()
+        DAEMON_LastStepRoute := ""
+    }
     DAEMON_WriteCursorState()
     Critical("Off")
     EXE_Log("DAEMON preloaded " DAEMON_Routes.Count " route(s)")
@@ -316,7 +386,7 @@ DAEMON_LoadRoute(name) {
 }
 
 DAEMON_OnHotkey(key, routeName, startAt, extra*) {
-    global EXE_HotkeyTick, DAEMON_RunPending
+    global EXE_HotkeyTick, DAEMON_RunPending, DAEMON_LastStepRoute
     Critical("On")
     DAEMON_CheckCapture()
     if DAEMON_Paused || DAEMON_CaptureOwner || EXE_Running || DAEMON_RunPending {
@@ -337,49 +407,125 @@ DAEMON_OnHotkey(key, routeName, startAt, extra*) {
         total := data["points"].Length
         if (total < 1 || startAt > total)
             return
-        cur := DAEMON_Cursors.Has(routeName) ? DAEMON_Cursors[routeName] : startAt
-        if (cur > total)
-            cur := startAt
+        cur := DAEMON_NextIndex(routeName, startAt, total)
+        DAEMON_LastStepRoute := routeName
+        DAEMON_Cursors[routeName] := cur
+        attempt := Map("point", DAEMON_PointInfo(data, cur), "phase", "running")
+        DAEMON_Attempts[routeName] := attempt
+        DAEMON_WriteCursorState()
         ToolTip("game_helper: " routeName " 第 " cur "/" total " 点")
         SetTimer(() => ToolTip(), -800)
         EXE_Log("HOTKEY " key " -> step " routeName " point " cur "/" total)
-        if EXE_RunRoute(data, cur, cur) {
-            DAEMON_Cursors[routeName] := cur + 1
-            EXE_Log("CURSOR " routeName " -> " (cur + 1))
+        try {
+            if EXE_RunRoute(data, cur, cur) {
+                DAEMON_Cursors[routeName] := DAEMON_Advance(cur, startAt, total)
+                attempt["phase"] := "completed"
+                EXE_Log("CURSOR " routeName " -> " DAEMON_Cursors[routeName])
+            }
+        } finally {
+            if attempt["phase"] = "running" {
+                attempt["phase"] := "incomplete"
+                EXE_Log("CURSOR " routeName " 停留在 " cur "（执行未成功，不推进）")
+            }
             DAEMON_WriteCursorState()
-        } else {
-            EXE_Log("CURSOR " routeName " 停留在 " cur "（执行未成功，不推进）")
         }
     } finally {
         DAEMON_RunPending := false
     }
 }
 
-DAEMON_WriteCursorState() {
-    stateDir := DAEMON_BaseDir "\state"
-    DirCreate(stateDir)
-    out := Map("routes", Map())
-    for _, hk in DAEMON_Hotkeys {
-        rn := hk.route, total := 0
-        try total := DAEMON_Routes[rn].data["points"].Length
-        lastDone := DAEMON_Cursors.Has(rn) ? DAEMON_Cursors[rn] - 1 : 0
-        if (lastDone > total)
-            lastDone := 0
-        out["routes"][rn] := Map("lastDone", lastDone, "total", total, "startAt", hk.startAt)
+DAEMON_NextIndex(routeName, startAt, total) {
+    index := DAEMON_Cursors.Get(routeName, startAt)
+    return index >= 1 && index <= total ? index : startAt
+}
+
+DAEMON_Advance(index, startAt, total) => index < total ? index + 1 : startAt
+
+DAEMON_PointInfo(data, index) {
+    return Map("index", index, "name", EXE_GetStr(data["points"][index], "name"))
+}
+
+DAEMON_MoveCursor(offset, mainKey, *) {
+    Critical("On")
+    try {
+        DAEMON_CheckCapture()
+        if DAEMON_Paused || DAEMON_CaptureOwner || EXE_Running || DAEMON_RunPending
+            return
+        routeName := DAEMON_LastStepRoute
+        for _, binding in DAEMON_Hotkeys {
+            if routeName != binding.route
+                continue
+            if DAEMON_LoadRoute(routeName) {
+                data := DAEMON_Routes[routeName].data
+                total := data["points"].Length
+                if binding.startAt <= total {
+                    index := DAEMON_NextIndex(routeName, binding.startAt, total)
+                    next := Max(1, Min(index + offset, total))
+                    DAEMON_Cursors[routeName] := next
+                    DAEMON_WriteCursorState()
+                    name := EXE_GetStr(data["points"][next], "name")
+                    ToolTip(data["name"] " · 下次执行第 " next " 点" (name != "" ? " · " name : ""))
+                    SetTimer(() => ToolTip(), -1000)
+                    return
+                }
+            }
+            DAEMON_WriteCursorState()
+            break
+        }
+        ToolTip("请先按路线快捷键执行单步")
+        SetTimer(() => ToolTip(), -1000)
+    } finally {
+        Critical("Off")
+        ; 保持该热键线程直到松开，避免按住按键时系统重复移动。
+        KeyWait(mainKey)
     }
-    path := stateDir "\cursor.json", tmp := path ".tmp"
-    try FileDelete(tmp)
-    FileAppend(JSON.stringify(out), tmp, "UTF-8")
-    FileMove(tmp, path, 1)
+}
+
+DAEMON_WriteCursorState() {
+    try {
+        stateDir := DAEMON_BaseDir "\state"
+        DirCreate(stateDir)
+        out := Map("paused", DAEMON_Paused ? JSON.true : JSON.false, "routes", Map())
+        for _, hk in DAEMON_Hotkeys {
+            routeName := hk.route
+            attempt := DAEMON_Attempts.Get(routeName, JSON.null)
+            next := JSON.null
+            if DAEMON_Routes.Has(routeName) {
+                data := DAEMON_Routes[routeName].data
+                total := data["points"].Length
+                if hk.startAt <= total {
+                    index := DAEMON_NextIndex(routeName, hk.startAt, total)
+                    if attempt != JSON.null && attempt["phase"] = "running"
+                        index := DAEMON_Advance(index, hk.startAt, total)
+                    next := DAEMON_PointInfo(data, index)
+                }
+            }
+            out["routes"][routeName] := Map("attempt", attempt, "next", next)
+        }
+        path := stateDir "\cursor.json", tmp := path ".tmp"
+        try FileDelete(tmp)
+        FileAppend(JSON.stringify(out), tmp, "UTF-8")
+        ; 同目录替换时始终保留一个完整快照供管理器读取。
+        loop 3 {
+            if DllCall("MoveFileExW", "str", tmp, "str", path, "uint", 1)
+                return
+            error := A_LastError
+            if A_Index = 3 || (error != 5 && error != 32)
+                throw OSError(error)
+            Sleep(5)
+        }
+    } catch as e {
+        EXE_Log("DAEMON 单步状态写入失败: " e.Message)
+    }
 }
 
 DAEMON_OnPing(wParam, lParam, msg, hwnd) {
-    return (DAEMON_Hotkeys.Count << 1) | (EXE_Running || DAEMON_RunPending ? 1 : 0)
+    return ((DAEMON_Hotkeys.Count + DAEMON_PointKeys.Count) << 1) | (EXE_Running || DAEMON_RunPending ? 1 : 0)
 }
 
 DAEMON_OnReload(wParam, lParam, msg, hwnd) {
     EXE_Log("MSG reload from " wParam)
-    return DAEMON_LoadAll() ? 1 : 0
+    return DAEMON_LoadAll(lParam = 1) ? 1 : 0
 }
 
 DAEMON_OnStop(wParam, lParam, msg, hwnd) {
@@ -388,9 +534,7 @@ DAEMON_OnStop(wParam, lParam, msg, hwnd) {
     return 1
 }
 
-; A capture lease only suppresses route hotkeys. The original tray pause state,
-; enabled flags, and cursors are preserved; stop remains live. Three seconds of
-; silence, owner destruction/PID change, or foreground loss releases the lease.
+; 录制期间释放已注册的按键。三秒内未续租、窗口关闭、进程变化或失焦时恢复绑定。
 DAEMON_Now() => DllCall("GetTickCount64", "uint64")
 
 DAEMON_OwnerValid(owner, expectedPid := 0) {
@@ -401,9 +545,14 @@ DAEMON_OwnerValid(owner, expectedPid := 0) {
     return pid != 0 && (!expectedPid || pid = expectedPid)
 }
 
-DAEMON_SetRouteKeys() {
+DAEMON_SetCaptureAndPauseKeys() {
+    state := DAEMON_Paused || DAEMON_CaptureOwner ? "Off" : "On"
     for _, hk in DAEMON_Hotkeys
-        Hotkey(hk.key, DAEMON_Paused || DAEMON_CaptureOwner ? "Off" : "On")
+        Hotkey(hk.key, state)
+    for _, hk in DAEMON_PointKeys
+        Hotkey(hk.key, state)
+    if DAEMON_StopKey != ""
+        Hotkey(DAEMON_StopKey, DAEMON_CaptureOwner ? "Off" : "On")
 }
 
 DAEMON_ReleaseCapture(reason) {
@@ -415,7 +564,7 @@ DAEMON_ReleaseCapture(reason) {
     DAEMON_CaptureDeadline := 0
     DAEMON_Paused := DAEMON_CapturePause
     SetTimer(DAEMON_CaptureWatch, 0)
-    DAEMON_SetRouteKeys()
+    DAEMON_SetCaptureAndPauseKeys()
     EXE_Log("CAPTURE ended: " reason "; paused=" DAEMON_Paused)
 }
 
@@ -443,7 +592,7 @@ DAEMON_OnCaptureBegin(owner, lParam, msg, hwnd) {
         pid := 0
         DllCall("GetWindowThreadProcessId", "ptr", owner, "uint*", &pid)
         DAEMON_CaptureOwnerPid := pid
-        DAEMON_SetRouteKeys()
+        DAEMON_SetCaptureAndPauseKeys()
         EXE_Log("CAPTURE began owner=" owner "; paused=" DAEMON_CapturePause)
     }
     DAEMON_CaptureDeadline := DAEMON_Now() + 3000
@@ -520,7 +669,8 @@ DAEMON_TogglePause() {
     if DAEMON_CaptureOwner
         return
     DAEMON_Paused := !DAEMON_Paused
-    DAEMON_SetRouteKeys()
+    DAEMON_SetCaptureAndPauseKeys()
+    DAEMON_WriteCursorState()
     state := DAEMON_Paused ? "已暂停" : "已恢复"
     EXE_Log("DAEMON hotkeys " state)
     TrayTip("game_helper v2 daemon", "热键 " state, 1)

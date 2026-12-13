@@ -17,7 +17,7 @@ fn library() -> SharedLibrary {
             {"id":"center","name":"中心操作","parameters":[{"id":"p","name":"延迟","kind":"duration","value":50}],
              "operations":[{"type":"click","pos":{"global":"map"}},{"type":"wait","ms":{"param":"p"}}]},
             {"id":"open","name":"打开地图","parameters":[{"id":"d","name":"等待","kind":"duration","value":100}],
-             "operations":[{"type":"key","key":"m"},{"type":"group_ref","groupId":"center","arguments":{"p":{"param":"d"}}}]}
+             "operations":[{"type":"tap","key":"m"},{"type":"group_ref","groupId":"center","arguments":{"p":{"param":"d"}}}]}
         ]
     })).unwrap()
 }
@@ -82,6 +82,7 @@ fn variables_and_nested_arguments_compile_in_order_and_round_trip() {
     let compiled = src.compile(&lib).unwrap();
     assert!(compiled.variables.is_empty());
     let out = ops_json(&compiled);
+    assert_eq!(out[0]["type"], "tap");
     assert_eq!(out[0]["key"], "m");
     assert_eq!(out[1]["pos"], json!([0.2, 0.8]));
     assert_eq!(out[2]["ms"], 321);

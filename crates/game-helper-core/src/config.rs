@@ -54,6 +54,10 @@ pub struct Hotkeys {
     #[serde(default = "stop_key")]
     pub stop_all: String,
     #[serde(default)]
+    pub previous_point: String,
+    #[serde(default)]
+    pub next_point: String,
+    #[serde(default)]
     pub bindings: Vec<Binding>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -62,8 +66,39 @@ impl Default for Hotkeys {
     fn default() -> Self {
         Self {
             stop_all: stop_key(),
+            previous_point: String::new(),
+            next_point: String::new(),
             bindings: Vec::new(),
             extra: Map::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlobalHotkey {
+    StopAll,
+    PreviousPoint,
+    NextPoint,
+}
+
+impl GlobalHotkey {
+    pub const ALL: [Self; 3] = [Self::StopAll, Self::PreviousPoint, Self::NextPoint];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StopAll => "全局急停",
+            Self::PreviousPoint => "前一个点位",
+            Self::NextPoint => "后一个点位",
+        }
+    }
+}
+
+impl Hotkeys {
+    pub fn global(&self, action: GlobalHotkey) -> &str {
+        match action {
+            GlobalHotkey::StopAll => &self.stop_all,
+            GlobalHotkey::PreviousPoint => &self.previous_point,
+            GlobalHotkey::NextPoint => &self.next_point,
         }
     }
 }
@@ -103,7 +138,51 @@ impl Config {
                 binding.enabled = false;
             }
         }
+        for action in GlobalHotkey::ALL {
+            config.validate_global_hotkey(
+                action,
+                &hotkey_canonical(config.hotkeys.global(action))?,
+            )?;
+        }
         Ok(config)
+    }
+
+    pub fn set_global_hotkey(&mut self, action: GlobalHotkey, hotkey: &str) -> Result<()> {
+        let hotkey = hotkey_to_ahk(hotkey)?;
+        self.validate_global_hotkey(action, &hotkey_canonical(&hotkey)?)?;
+        match action {
+            GlobalHotkey::StopAll => self.hotkeys.stop_all = hotkey,
+            GlobalHotkey::PreviousPoint => self.hotkeys.previous_point = hotkey,
+            GlobalHotkey::NextPoint => self.hotkeys.next_point = hotkey,
+        }
+        Ok(())
+    }
+
+    fn validate_global_hotkey(&self, action: GlobalHotkey, key: &str) -> Result<()> {
+        if key.is_empty() {
+            return Ok(());
+        }
+        for other in GlobalHotkey::ALL {
+            if other != action {
+                ensure!(
+                    !stop_conflicts(key, &hotkey_canonical(self.hotkeys.global(other))?),
+                    "「{}」与「{}」的快捷键冲突",
+                    action.label(),
+                    other.label()
+                );
+            }
+        }
+        for binding in &self.hotkeys.bindings {
+            if binding.enabled && binding.action == "run_route" {
+                ensure!(
+                    !stop_conflicts(key, &hotkey_canonical(&binding.hotkey)?),
+                    "「{}」与路线「{}」的快捷键冲突",
+                    action.label(),
+                    binding.route
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn set_binding(&mut self, stem: &str, hotkey: &str, start_at: usize) -> Result<()> {
@@ -115,7 +194,7 @@ impl Config {
             self.hotkeys.bindings.retain(|b| b.route != stem);
             return Ok(());
         }
-        self.ensure_not_stop(&key)?;
+        self.ensure_not_global(&key)?;
         let existing = self.hotkeys.bindings.iter().position(|b| b.route == stem);
         let enabled = existing.is_some_and(|i| self.hotkeys.bindings[i].enabled);
         // All fallible checks precede mutation, including checks of other bindings.
@@ -158,7 +237,7 @@ impl Config {
             ensure!(binding.action == "run_route", "此绑定不是路线执行快捷键");
             let key = hotkey_canonical(&binding.hotkey)?;
             ensure!(!key.is_empty(), "路线尚未绑定快捷键");
-            self.ensure_not_stop(&key)?;
+            self.ensure_not_global(&key)?;
             self.conflicting_bindings(stem, &key)?
         } else {
             Vec::new()
@@ -170,9 +249,14 @@ impl Config {
         Ok(())
     }
 
-    fn ensure_not_stop(&self, key: &str) -> Result<()> {
-        let stop = hotkey_canonical(&self.hotkeys.stop_all)?;
-        ensure!(!stop_conflicts(key, &stop), "路线快捷键不能占用全局急停键");
+    fn ensure_not_global(&self, key: &str) -> Result<()> {
+        for action in GlobalHotkey::ALL {
+            ensure!(
+                !stop_conflicts(key, &hotkey_canonical(self.hotkeys.global(action))?),
+                "路线快捷键与「{}」冲突",
+                action.label()
+            );
+        }
         Ok(())
     }
 

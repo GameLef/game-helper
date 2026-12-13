@@ -125,9 +125,11 @@ fn config_unknown_fields_survive_and_apostrophe_binding_remains() {
 #[test]
 fn cursor_json_accepts_utf8_bom() {
     let mut bytes = vec![0xef, 0xbb, 0xbf];
-    bytes.extend_from_slice(br#"{"routes":{"-6":{"lastDone":27,"total":27,"startAt":1}}}"#);
+    bytes.extend_from_slice(
+        br#"{"paused":false,"routes":{"-6":{"attempt":null,"next":{"index":27,"name":""}}}}"#,
+    );
     let value: CursorState = json_bytes(&bytes).unwrap();
-    assert_eq!(value.routes["-6"].last_done, 27);
+    assert_eq!(value.routes["-6"].next.as_ref().unwrap().index, 27);
 }
 #[test]
 fn human_and_native_ahk_hotkeys() {
@@ -233,15 +235,19 @@ fn read_cursor_round_trips_written_state() {
     fs::create_dir_all(paths.cursor().parent().unwrap()).unwrap();
     fs::write(
         &paths.cursor(),
-        r#"{"routes":{"中文 -6":{"lastDone":27,"total":28,"startAt":3}}}"#,
+        r#"{"paused":true,"routes":{"中文 -6":{"attempt":{"phase":"completed","point":{"index":27,"name":"确认"}},"next":{"index":3,"name":"返回"}}}}"#,
     )
     .unwrap();
     let state = read_cursor(&paths).unwrap();
     let cursor = state.routes.get("中文 -6").unwrap();
+    let attempt = cursor.attempt.as_ref().unwrap();
+    let next = cursor.next.as_ref().unwrap();
+    assert!(state.paused);
     assert_eq!(
-        (cursor.last_done, cursor.total, cursor.start_at),
-        (27, 28, 3)
+        (attempt.point.index, attempt.point.name.as_str()),
+        (27, "确认")
     );
+    assert_eq!((next.index, next.name.as_str()), (3, "返回"));
 }
 #[test]
 fn delete_route_removes_source_cache_and_binding_with_report() {

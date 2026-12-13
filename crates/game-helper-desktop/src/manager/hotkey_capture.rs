@@ -1,4 +1,4 @@
-//! Keyboard capture owns a short-lived service lease and never changes route documents.
+//! 路线与全局快捷键共用录制流程，由执行服务临时释放按键。
 use super::*;
 use game_helper_core::config::{Config, hotkey_display, hotkey_to_ahk};
 use game_helper_windows::{hotkey, window as win};
@@ -23,13 +23,27 @@ impl Drop for CaptureLease {
 }
 
 pub(super) struct HotkeyCapture {
-    pub(super) stem: String,
+    pub(super) target: CaptureTarget,
     pub(super) candidate: Option<String>,
     pub(super) error: Option<String>,
     pub(super) saving: bool,
     pub(super) armed: bool,
     pub(super) modifiers: Modifiers,
     lease: Option<CaptureLease>,
+}
+
+pub(super) enum CaptureTarget {
+    Route(String),
+    Global(GlobalHotkey),
+}
+
+impl CaptureTarget {
+    pub(super) fn label(&self) -> &str {
+        match self {
+            Self::Route(_) => "路线快捷键",
+            Self::Global(action) => action.label(),
+        }
+    }
 }
 
 struct ConfigChange {
@@ -49,14 +63,24 @@ fn save_config_change(
     let client = DaemonClient::new(paths);
     let state = client.status()?;
     ensure!(!state.busy, "执行服务正在回放，请空闲后修改快捷键");
+    let globals_changed = GlobalHotkey::ALL
+        .into_iter()
+        .any(|action| config.value.hotkeys.global(action) != previous.hotkeys.global(action));
+    let reload = || {
+        if globals_changed {
+            client.reload_hotkeys()
+        } else {
+            client.reload()
+        }
+    };
     config.save()?;
     if state.running
-        && let Err(error) = client.reload()
+        && let Err(error) = reload()
     {
         let desired = config.value.clone();
         config.value = previous;
         let recovery = match config.save() {
-            Ok(()) => match client.reload() {
+            Ok(()) => match reload() {
                 Ok(()) => "已恢复原配置及服务注册".to_string(),
                 Err(e) => format!("原配置已恢复，服务状态未知：{e:#}；请检查并重载服务"),
             },
@@ -267,6 +291,44 @@ impl Manager {
         ensure!(!doc.dirty(), "请先保存路线，再设置快捷键");
         ensure!(!doc.route().points.is_empty(), "请先添加并保存至少一个点位");
         let stem = doc.stem()?;
+        self.begin_capture(CaptureTarget::Route(stem), window, cx)
+    }
+
+    pub(super) fn begin_global_hotkey_capture(
+        &mut self,
+        action: GlobalHotkey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.hotkey_mutation_allowed()?;
+        self.begin_capture(CaptureTarget::Global(action), window, cx)
+    }
+
+    pub(super) fn clear_global_hotkey(
+        &mut self,
+        action: GlobalHotkey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.hotkey_mutation_allowed()?;
+        let mut config = self.config.clone().context("配置不可用")?;
+        config.value.set_global_hotkey(action, "")?;
+        self.persist_hotkey_config(
+            config,
+            format!("「{}」已清除", action.label()),
+            false,
+            window,
+            cx,
+        );
+        Ok(())
+    }
+
+    fn begin_capture(
+        &mut self,
+        target: CaptureTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         let owner = win::foreground_window()
             .filter(|info| info.pid == std::process::id())
             .context("请先激活管理器窗口")?
@@ -284,16 +346,16 @@ impl Manager {
                 } else {
                     None
                 };
-                Ok((stem, lease))
+                Ok((target, lease))
             },
             |view, result, window, cx| match result {
-                Ok((stem, lease)) => {
+                Ok((target, lease)) => {
                     if !window.is_window_active() {
                         return;
                     }
                     view.cancel_list_drag(cx);
                     view.capture = Some(HotkeyCapture {
-                        stem,
+                        target,
                         candidate: None,
                         error: None,
                         saving: false,
@@ -365,11 +427,17 @@ impl Manager {
     }
 
     pub(super) fn finish_hotkey_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.capture.take();
+        let capture = self.capture.take();
         // The capture task exits after seeing None. Do not drop it from inside
         // its own callback while it is driving a save or cancellation.
-        if window.is_window_active() {
-            self.hotkey_button_focus.focus(window, cx);
+        if window.is_window_active()
+            && let Some(capture) = capture
+        {
+            let focus = match capture.target {
+                CaptureTarget::Route(_) => &self.hotkey_button_focus,
+                CaptureTarget::Global(action) => &self.global_hotkey_focus[action as usize],
+            };
+            focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -428,15 +496,26 @@ impl Manager {
             let capture = self.capture.as_ref().context("录制已结束")?;
             let key = capture.candidate.as_ref().context("尚未捕获按键")?;
             let mut config = self.config.clone().context("配置不可用")?;
+            let CaptureTarget::Route(stem) = &capture.target else {
+                if let CaptureTarget::Global(action) = capture.target {
+                    config.value.set_global_hotkey(action, key)?;
+                }
+                let message = format!(
+                    "「{}」已设置为 {}",
+                    capture.target.label(),
+                    hotkey_display(key)
+                );
+                return Ok((config, message));
+            };
             let start = config
                 .value
-                .binding_for(&capture.stem)
+                .binding_for(stem)
                 .map(|binding| binding.start_at)
                 .unwrap_or(1);
-            config.value.set_binding(&capture.stem, key, start)?;
+            config.value.set_binding(stem, key, start)?;
             let enabled = config
                 .value
-                .binding_for(&capture.stem)
+                .binding_for(stem)
                 .is_some_and(|binding| binding.enabled);
             let message = format!(
                 "快捷键已设置为 {}{}",

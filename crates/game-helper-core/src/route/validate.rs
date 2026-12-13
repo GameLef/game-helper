@@ -109,7 +109,9 @@ pub(super) fn atomic(raw: &Value, location: &str) -> Result<Operation> {
         .as_str()
         .and_then(|s| OpKind::ALL.into_iter().find(|k| k.label() == s))
         .with_context(|| {
-            format!("{location}: 未知操作类型（支持 click/key/press/wheel/drag/wait/drag_native）")
+            format!(
+                "{location}: 未知操作类型（支持 click/key/tap/press/wheel/drag/wait/drag_native）"
+            )
         })?;
     let name = match raw.get("name") {
         None => String::new(),
@@ -145,7 +147,7 @@ pub(super) fn atomic(raw: &Value, location: &str) -> Result<Operation> {
             params.insert("button".into(), button);
             params.insert("clicks".into(), clicks);
         }
-        OpKind::Key | OpKind::Press => {
+        OpKind::Key | OpKind::Tap | OpKind::Press => {
             params.insert(
                 "key".into(),
                 json!(required_string(&raw["key"], &format!("{location}.key"))?),
@@ -154,7 +156,7 @@ pub(super) fn atomic(raw: &Value, location: &str) -> Result<Operation> {
                 let up = raw.get("up").cloned().unwrap_or(json!(false));
                 ensure!(up.is_boolean(), "{location}: up 必须是布尔值");
                 params.insert("up".into(), up);
-            } else {
+            } else if kind == OpKind::Press {
                 params.insert(
                     "ms".into(),
                     number(&raw["ms"], &format!("{location}.ms"), true, Some(1.0))?,

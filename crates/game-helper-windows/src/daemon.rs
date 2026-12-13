@@ -183,10 +183,21 @@ impl DaemonClient {
         anyhow::bail!("停止 daemon 超时，尚未确认退出")
     }
     pub fn reload(&self) -> Result<()> {
+        self.reload_config(false)
+    }
+    /// 应用快捷键配置并保留当前单步位置。
+    pub fn reload_hotkeys(&self) -> Result<()> {
+        self.reload_config(true)
+    }
+    fn reload_config(&self, preserve_cursor: bool) -> Result<()> {
         let hwnd = self.hwnd().context("daemon 未运行")?;
         ensure!(!self.status()?.busy, "daemon 正在执行，空闲后才能重载");
         ensure!(
-            self.send(hwnd, Self::message_id(MSG_NAME_RELOAD)?, LPARAM(0))? == 1,
+            self.send(
+                hwnd,
+                Self::message_id(MSG_NAME_RELOAD)?,
+                LPARAM(isize::from(preserve_cursor)),
+            )? == 1,
             "daemon 拒绝重载"
         );
         Ok(())
@@ -216,7 +227,7 @@ impl DaemonClient {
         ensure!(owner_hwnd != 0, "热键录制需要有效的管理器窗口句柄");
         let hwnd = self
             .hwnd()
-            .context("daemon 未运行，无法暂停路线热键进行录制")?;
+            .context("daemon 未运行，无法暂停快捷键进行录制")?;
         ensure!(
             self.send_parameter(
                 hwnd,
@@ -228,10 +239,7 @@ impl DaemonClient {
         );
         Ok(())
     }
-    /// Lease route-hotkey suppression for a live foreground manager HWND.
-    /// Only accepted while idle. Renew every second; the daemon restores the
-    /// previous pause state after three seconds, owner destruction, or focus loss.
-    /// Emergency stop stays active and configuration/cursors are untouched.
+    /// 空闲时暂时释放快捷键，失焦、窗口关闭或三秒未续约后恢复。
     pub fn capture_begin(&self, owner_hwnd: isize) -> Result<()> {
         self.capture_message(MSG_NAME_CAPTURE_BEGIN, owner_hwnd)
     }

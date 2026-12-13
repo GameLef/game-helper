@@ -52,6 +52,7 @@ pub fn fields_for(kind: OpKind) -> &'static [&'static str] {
     match kind {
         OpKind::Click => &["pos", "button", "clicks", "jitter"],
         OpKind::Key => &["key", "up", "jitter"],
+        OpKind::Tap => &["key", "jitter"],
         OpKind::Press => &["key", "ms", "jitter"],
         OpKind::Wait => &["ms", "jitter"],
         OpKind::Wheel => &["delta", "jitter"],

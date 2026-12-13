@@ -117,6 +117,7 @@ EXE_RunRoute(route, startAt := 1, only := 0) {
     EXE_Running := true
     EXE_StopFlag := false
     firstAction := true
+    heldKeys := Map()
     ok := false
     try {
         target := route["target"]
@@ -168,31 +169,51 @@ EXE_RunRoute(route, startAt := 1, only := 0) {
                     break 2
                 }
                 t0 := A_TickCount
-                EXE_ExecuteOp(op, client)
+                EXE_ExecuteOp(op, client, heldKeys)
                 if (firstAction && EXE_HotkeyTick > 0) {
                     EXE_Log("LATENCY hotkey->first action = " (t0 - EXE_HotkeyTick) " ms")
                     firstAction := false
                 }
             }
         }
-        EXE_Log("DONE " (EXE_StopFlag ? "(aborted)" : "(ok)"))
         ok := !EXE_StopFlag
     } catch as e {
         EXE_Log("EXCEPTION: " e.Message " @ " e.What " line " e.Line)
         ok := false
     } finally {
+        for _, key in heldKeys {
+            try {
+                Send("{Blind}{" key " up}")
+                EXE_Log("  op key {" key " up}（结束清理）")
+            } catch as e {
+                ok := false
+                EXE_Log("ERROR: 清理按键 " key " 失败 " e.Message)
+            }
+        }
         EXE_Running := false
         EXE_StopFlag := false
     }
+    EXE_Log("DONE " (ok ? "(ok)" : "(aborted)"))
     return ok
 }
 
+; 同一个键的别名使用相同的标识，区分左右修饰键和扩展键。
+EXE_KeyIdentity(key) {
+    scanCode := GetKeySC(key)
+    if scanCode
+        return "sc" scanCode
+    virtualKey := GetKeyVK(key)
+    return virtualKey ? "vk" virtualKey : StrLower(key)
+}
+
+EXE_ReleaseKey(key, identity, heldKeys) {
+    Send("{Blind}{" heldKeys.Get(identity, key) " up}")
+    if heldKeys.Has(identity)
+        heldKeys.Delete(identity)
+}
+
 ; ---------- 单个操作执行 ----------
-EXE_ExecuteOp(op, client) {
-    static typeName := Map(
-        "click", "点击", "key", "按键", "press", "按住",
-        "wheel", "滚轮", "drag", "拖拽", "wait", "等待", "drag_native", "原生拖动"
-    )
+EXE_ExecuteOp(op, client, heldKeys) {
     t := op["type"]
     jitter := op.Has("jitter") ? Integer(op["jitter"]) : 0
 
@@ -204,19 +225,37 @@ EXE_ExecuteOp(op, client) {
             MouseClick(btn, pos.x, pos.y, clicks)
             EXE_Log("  op click " btn " @ " pos.x "," pos.y " x" clicks)
         case "key":
-            k := op["key"]
-            if (op.Has("up") && op["up"] = true)
-                Send("{" k " up}")
-            else
-                Send("{" k "}")
-            EXE_Log("  op key {" k "}")
+            key := op["key"]
+            identity := EXE_KeyIdentity(key)
+            if op.Has("up") && op["up"] = true {
+                EXE_ReleaseKey(key, identity, heldKeys)
+                EXE_Log("  op key {" key " up}")
+            } else if !heldKeys.Has(identity) {
+                heldKeys[identity] := key
+                Send("{Blind}{" key " down}")
+                EXE_Log("  op key {" key " down}")
+            }
+        case "tap":
+            key := op["key"]
+            if heldKeys.Has(EXE_KeyIdentity(key)) {
+                EXE_Log("  op tap {" key "}（已按住）")
+            } else {
+                Send((heldKeys.Count ? "{Blind}" : "") "{" key "}")
+                EXE_Log("  op tap {" key "}")
+            }
         case "press":
-            k := op["key"]
+            key := op["key"]
+            identity := EXE_KeyIdentity(key)
             ms := Integer(op["ms"])
-            Send("{" k " down}")
-            EXE_Sleep(ms)
-            Send("{" k " up}")
-            EXE_Log("  op press {" k "} " ms "ms")
+            if heldKeys.Has(identity) {
+                EXE_Sleep(ms)
+            } else {
+                heldKeys[identity] := key
+                Send("{Blind}{" key " down}")
+                EXE_Sleep(ms)
+                EXE_ReleaseKey(key, identity, heldKeys)
+            }
+            EXE_Log("  op press {" key "} " ms "ms")
         case "wheel":
             d := Integer(op["delta"])
             n := Abs(d)
@@ -325,7 +364,7 @@ EXE_DragNative(op, client, jitter := 0) {
 EXE_StopAllHandler(*) {
     global EXE_StopFlag
     EXE_StopFlag := true
-    EXE_Log("HOTKEY stop-all triggered (F12/自定义)")
+    EXE_Log("HOTKEY stop-all triggered")
     ToolTip("game_helper: 已触发急停")
     SetTimer(() => ToolTip(), -1500)
 }

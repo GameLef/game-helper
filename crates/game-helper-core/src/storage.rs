@@ -184,16 +184,36 @@ pub fn read_cursor(paths: &AppPaths) -> Result<CursorState> {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CursorState {
-    #[serde(default)]
+    pub paused: bool,
     pub routes: std::collections::BTreeMap<String, RouteCursor>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteCursor {
-    pub last_done: usize,
-    pub total: usize,
-    pub start_at: usize,
+    pub attempt: Option<StepAttempt>,
+    pub next: Option<StepPoint>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StepPoint {
+    pub index: usize,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StepAttempt {
+    pub point: StepPoint,
+    pub phase: StepPhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StepPhase {
+    Running,
+    Completed,
+    Incomplete,
 }
 
 #[derive(Clone, Debug)]

@@ -1,6 +1,10 @@
 //! Route workspace presentation. All document mutations stay in the parent actions.
 use super::*;
 use crate::workspace_theme::*;
+use game_helper_core::{
+    config::hotkey_display,
+    storage::{StepPhase, StepPoint},
+};
 use gpui_kit::base::{h_resizable, resizable_panel};
 use gpui_kit::component::{
     Selectable, Sizable,
@@ -53,6 +57,7 @@ fn op_name(kind: OpKind) -> &'static str {
     match kind {
         OpKind::Click => "点击",
         OpKind::Key => "按下 / 松开",
+        OpKind::Tap => "点按",
         OpKind::Press => "按住按键",
         OpKind::Wheel => "滚轮",
         OpKind::Drag => "拖动",
@@ -1557,6 +1562,20 @@ impl Manager {
                         .selected(self.service_open),
                     )
                     .child(
+                        self.button(
+                            "global-settings",
+                            "全局设置",
+                            Action::ToggleSettings,
+                            false,
+                            cx,
+                        )
+                        .accessibility_id("global-settings")
+                        .track_focus(&self.settings_focus)
+                        .ghost()
+                        .small()
+                        .h(px(28.)),
+                    )
+                    .child(
                         self.button("picker", "取点工具", Action::Picker, false, cx)
                             .small()
                             .h(px(28.)),
@@ -1635,19 +1654,209 @@ impl Manager {
                             ),
                     )
                     .child(muted(details))
-                    .child(muted("所有路线通过执行服务回放；正在回放时可使用急停键。")),
+                    .child(muted("所有路线通过执行服务回放。")),
             );
         }
         header
     }
 
-    fn execution_progress(&self) -> String {
-        self.document
-            .as_ref()
-            .and_then(|d| d.stem().ok())
-            .and_then(|s| self.cursor.routes.get(&s))
-            .map(|p| format!("单步 {}/{}，起始点 {}", p.last_done, p.total, p.start_at))
-            .unwrap_or_else(|| "尚无单步进度".into())
+    fn settings_page(&self, cx: &Context<Self>) -> impl IntoElement {
+        let unavailable = self.config.is_none() || self.daemon.busy || self.daemon_error.is_some();
+        let mut shortcuts = column()
+            .gap_3()
+            .p_4()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color(BORDER))
+            .bg(color(SURFACE))
+            .child(heading("全局快捷键"));
+        for action in GlobalHotkey::ALL {
+            let id = action as usize;
+            let key = self
+                .config
+                .as_ref()
+                .map(|config| config.value.hotkeys.global(action))
+                .unwrap_or_default();
+            let assigned = !key.is_empty();
+            let display = if assigned {
+                hotkey_display(key)
+            } else {
+                "未设置".into()
+            };
+            shortcuts = shortcuts.child(
+                row()
+                    .id(("global-hotkey-row", id))
+                    .role(gpui_kit::Role::Group)
+                    .aria_label(format!("{}，{display}", action.label()))
+                    .flex_wrap()
+                    .justify_between()
+                    .border_t_1()
+                    .border_color(color(BORDER))
+                    .pt_3()
+                    .child(
+                        column()
+                            .min_w(px(140.))
+                            .flex_1()
+                            .child(action.label())
+                            .child(muted(display)),
+                    )
+                    .child(
+                        row()
+                            .child(
+                                self.button(
+                                    ("record-global-hotkey", id),
+                                    if assigned { "改绑" } else { "录制" },
+                                    Action::SetGlobalHotkey(action),
+                                    unavailable,
+                                    cx,
+                                )
+                                .accessibility_id(format!("record-global-hotkey-{id}"))
+                                .accessibility_label(format!(
+                                    "{}{}",
+                                    if assigned { "改绑" } else { "录制" },
+                                    action.label()
+                                ))
+                                .track_focus(&self.global_hotkey_focus[id])
+                                .small(),
+                            )
+                            .child(
+                                self.button(
+                                    ("clear-global-hotkey", id),
+                                    "清除",
+                                    Action::ClearGlobalHotkey(action),
+                                    unavailable || !assigned,
+                                    cx,
+                                )
+                                .accessibility_id(format!("clear-global-hotkey-{id}"))
+                                .accessibility_label(format!("清除{}", action.label()))
+                                .ghost()
+                                .small(),
+                            ),
+                    ),
+            );
+        }
+        div()
+            .id("global-settings-page")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                column()
+                    .max_w(px(760.))
+                    .mx_auto()
+                    .p_4()
+                    .gap_4()
+                    .child(
+                        row()
+                            .child(
+                                self.button(
+                                    "settings-back",
+                                    "返回",
+                                    Action::ToggleSettings,
+                                    false,
+                                    cx,
+                                )
+                                .accessibility_id("settings-back")
+                                .track_focus(&self.settings_focus)
+                                .ghost()
+                                .small(),
+                            )
+                            .child(heading("全局设置")),
+                    )
+                    .child(shortcuts)
+                    .child(muted(
+                        "点位快捷键调整最近一次通过路线快捷键触发单步的路线。",
+                    )),
+            )
+    }
+
+    fn step_point_text(point: &StepPoint) -> String {
+        let name = point.name.trim();
+        if name.is_empty() {
+            format!("第 {} 点", point.index)
+        } else {
+            format!("第 {} 点 · {name}", point.index)
+        }
+    }
+
+    fn execution_progress(&self) -> Option<impl IntoElement> {
+        let doc = self.document.as_ref()?;
+        let stem = doc.stem().ok();
+        let binding = stem
+            .as_deref()
+            .and_then(|stem| self.config.as_ref()?.value.binding_for(stem));
+        let cursor = stem
+            .as_deref()
+            .and_then(|stem| self.cursor.routes.get(stem));
+        let disabled = if self.daemon_error.is_some() {
+            Some("执行服务状态未知")
+        } else if !self.daemon.running {
+            Some("执行服务未启动")
+        } else if !binding.is_some_and(|binding| binding.enabled) {
+            Some("路线快捷键未启用")
+        } else if self.cursor.paused {
+            Some("快捷键已暂停")
+        } else if cursor.is_none_or(|cursor| cursor.next.is_none()) {
+            Some("暂无可执行点位")
+        } else {
+            None
+        };
+        let attempt = cursor.and_then(|cursor| cursor.attempt.as_ref());
+        let next = cursor.and_then(|cursor| cursor.next.as_ref());
+        let active = attempt.is_some_and(|attempt| attempt.phase == StepPhase::Running);
+        let current = disabled.map(str::to_owned).unwrap_or_else(|| {
+            attempt.map_or_else(
+                || "尚未执行".into(),
+                |attempt| {
+                    let status = match attempt.phase {
+                        StepPhase::Running => "正在执行",
+                        StepPhase::Completed => "上次完成",
+                        StepPhase::Incomplete => "上次未完成",
+                    };
+                    format!("{status} {}", Self::step_point_text(&attempt.point))
+                },
+            )
+        });
+        let upcoming = next.filter(|_| disabled.is_none()).map(|next| {
+            let label = if active {
+                "成功后执行"
+            } else {
+                "下次执行"
+            };
+            format!("{label} {}", Self::step_point_text(next))
+        });
+        let status_text = match &upcoming {
+            Some(upcoming) => format!("{current}，{upcoming}"),
+            None => current.clone(),
+        };
+        Some(
+            row()
+                .id("execution-progress")
+                .accessibility_id("execution-progress")
+                .role(gpui_kit::Role::Status)
+                .aria_label(status_text)
+                .flex_wrap()
+                .px_3()
+                .py_1()
+                .bg(color(SURFACE))
+                .child(Self::progress_item("current-step", current, false))
+                .children(upcoming.map(|text| Self::progress_item("next-step", text, true))),
+        )
+    }
+
+    fn progress_item(id: &'static str, text: String, emphasize: bool) -> impl IntoElement {
+        let tooltip = text.clone();
+        muted(text)
+            .id(id)
+            .min_w(px(165.))
+            .flex_1()
+            .pr_2()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_color(color(if emphasize { TEXT } else { MUTED }))
+            .tooltip(move |w, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx)
+            })
     }
 
     fn execution_bar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1656,7 +1865,9 @@ impl Manager {
             .config
             .as_ref()
             .map(|c| c.value.hotkeys.stop_all.as_str())
-            .unwrap_or("F12");
+            .filter(|key| !key.is_empty())
+            .map(hotkey_display)
+            .unwrap_or_else(|| "未设置".into());
         let disabled =
             !has_doc || !self.daemon.running || self.daemon.busy || self.daemon_error.is_some();
         let inputs_disabled = !has_doc
@@ -1797,6 +2008,7 @@ impl Manager {
 
     fn hotkey_dialog(&self, cx: &Context<Self>) -> impl IntoElement {
         let capture = self.capture.as_ref().expect("capture dialog");
+        let title = format!("录制{}", capture.target.label());
         let current = capture
             .candidate
             .as_ref()
@@ -1845,7 +2057,7 @@ impl Manager {
                     .id("hotkey-dialog")
                     .accessibility_id("hotkey-dialog")
                     .role(gpui_kit::Role::Dialog)
-                    .aria_label("设置快捷键，请按下快捷键")
+                    .aria_label(title.clone())
                     .occlude()
                     .w_full()
                     .max_w(px(500.))
@@ -1855,7 +2067,7 @@ impl Manager {
                     .border_1()
                     .border_color(color(BORDER))
                     .rounded(px(8.))
-                    .child(heading("请按下快捷键"))
+                    .child(heading(title))
                     .child(
                         div()
                             .id("hotkey-capture-value")
@@ -1871,9 +2083,7 @@ impl Manager {
                             .child(current),
                     )
                     .child(muted(hint))
-                    .child(muted(
-                        "捕获后自动保存；Esc 取消。录制期间路线热键临时停用，急停键仍有效。",
-                    ))
+                    .child(muted("松开按键后自动保存。按 Esc 取消。"))
                     .children(capture.error.as_ref().map(|error| {
                         div()
                             .id("hotkey-capture-error")
@@ -1962,8 +2172,11 @@ impl Manager {
                 self.welcome(cx)
             }
         };
-        let resource_editor = self.catalog_open() || self.definition_steps_open();
-        let body = if self.definition_steps_open() {
+        let resource_editor =
+            self.settings_open || self.catalog_open() || self.definition_steps_open();
+        let body = if self.settings_open {
+            self.settings_page(cx).into_any_element()
+        } else if self.definition_steps_open() {
             self.definition_steps_panel(cx).into_any_element()
         } else if self.catalog_open() {
             self.catalog_panel(cx).into_any_element()
@@ -1986,8 +2199,6 @@ impl Manager {
             self.status.clone()
         };
         let status_tooltip = status.clone();
-        let progress = self.execution_progress();
-        let progress_tooltip = progress.clone();
         let mut root = column()
             .relative()
             .size_full()
@@ -1998,12 +2209,17 @@ impl Manager {
             .children(self.ui_persistence_warning(cx))
             .child(div().flex_1().min_h_0().min_w_0().child(body))
             .children((!resource_editor).then(|| self.execution_bar(cx)))
+            .children(
+                (!resource_editor)
+                    .then(|| self.execution_progress())
+                    .flatten(),
+            )
             .child(
                 row()
                     .id("manager-status")
                     .role(gpui_kit::Role::Status)
                     .accessibility_id("manager-status")
-                    .aria_label(format!("{status}。{progress}"))
+                    .aria_label(status.clone())
                     .flex_shrink_0()
                     .px_3()
                     .py_1()
@@ -2028,22 +2244,7 @@ impl Manager {
                                     .build(w, cx)
                             })
                             .child(status),
-                    )
-                    .children((!self.status_is_error).then(|| {
-                        div()
-                            .id("execution-progress")
-                            .accessibility_id("execution-progress")
-                            .flex_shrink_0()
-                            .max_w(px(280.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .tooltip(move |w, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(progress_tooltip.clone())
-                                    .build(w, cx)
-                            })
-                            .child(progress)
-                    })),
+                    ),
             );
         if self.opening_route {
             root = root.child(
@@ -2077,7 +2278,10 @@ impl Manager {
         }
         root.id("manager-root")
             .on_drag_move(cx.listener(
-                |view, event: &gpui_kit::DragMoveEvent<super::catalog::CatalogDragPayload>, window, cx| {
+                |view,
+                 event: &gpui_kit::DragMoveEvent<super::catalog::CatalogDragPayload>,
+                 window,
+                 cx| {
                     view.move_catalog_drag(event, window, cx);
                 },
             ))

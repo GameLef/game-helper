@@ -174,6 +174,31 @@ fn stop_key_conflicts_are_rejected_without_mutation_and_legacy_conflicts_are_dis
 }
 
 #[test]
+fn global_shortcuts_conflict_atomically_and_clear_persists() {
+    use game_helper_core::config::GlobalHotkey::{NextPoint, PreviousPoint, StopAll};
+
+    let mut config = Config::default();
+    config.set_binding("路线一", "Alt+F9", 1).unwrap();
+    config.set_binding_enabled("路线一", true).unwrap();
+    config.set_global_hotkey(PreviousPoint, "^F10").unwrap();
+    config.set_global_hotkey(NextPoint, "^F11").unwrap();
+    let before = snapshot(&config);
+    let conflict = config.set_global_hotkey(NextPoint, "*F10").unwrap_err();
+    assert!(conflict.to_string().contains("前一个点位"));
+    let conflict = config.set_global_hotkey(StopAll, "!F9").unwrap_err();
+    assert!(conflict.to_string().contains("路线一"));
+    assert!(config.set_binding("路线二", "Ctrl+F11", 1).is_err());
+    assert_eq!(snapshot(&config), before);
+
+    config.set_global_hotkey(StopAll, "").unwrap();
+    config.set_global_hotkey(NextPoint, "").unwrap();
+    let restored = Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
+    assert_eq!(restored.hotkeys.global(StopAll), "");
+    assert_eq!(restored.hotkeys.global(PreviousPoint), "^F10");
+    assert_eq!(restored.hotkeys.global(NextPoint), "");
+}
+
+#[test]
 fn stop_protection_covers_wildcards_release_and_sided_modifier_overlap() {
     for (stop, route) in [
         ("F12", "F12 up"),

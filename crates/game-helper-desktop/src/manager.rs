@@ -1,6 +1,7 @@
 //! Native route editor. Blocking IO and daemon messages use background jobs.
 use anyhow::{Context as _, Result, ensure};
 use game_helper_core::{
+    config::GlobalHotkey,
     document::{EditMode, RouteDocument},
     library_store::SharedLibraryFile,
     manager_ui::{
@@ -47,6 +48,7 @@ enum Action {
     ToggleProperties,
     ToggleFiles,
     ToggleService,
+    ToggleSettings,
     ToggleNew,
     TogglePointInfo,
     ToggleOp(usize),
@@ -75,6 +77,8 @@ enum Action {
     Bind,
     SetHotkey,
     ClearHotkey,
+    SetGlobalHotkey(GlobalHotkey),
+    ClearGlobalHotkey(GlobalHotkey),
     ToggleHotkey(String, bool),
     AutoStart,
     RunPoint(usize),
@@ -174,6 +178,9 @@ pub struct Manager {
     properties_open: bool,
     files_open: bool,
     service_open: bool,
+    settings_open: bool,
+    settings_focus: FocusHandle,
+    global_hotkey_focus: [FocusHandle; 3],
     new_open: bool,
     status_is_error: bool,
     fields: BTreeMap<&'static str, Entity<InputState>>,
@@ -297,6 +304,9 @@ impl Manager {
             properties_open: false,
             files_open: false,
             service_open: false,
+            settings_open: false,
+            settings_focus: cx.focus_handle(),
+            global_hotkey_focus: std::array::from_fn(|_| cx.focus_handle()),
             new_open: false,
             status_is_error: false,
             routes: Vec::new(),
@@ -395,14 +405,16 @@ impl Manager {
         view.poll = Some(cx.spawn(async move |weak, cx| {
             let mut tick = 0;
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
                 tick += 1;
                 let client = client.clone();
                 let paths = paths.clone();
                 let (state, cursor) = cx
                     .background_spawn(async move {
                         (
-                            if tick % 2 == 0 {
+                            if tick % 8 == 0 {
                                 Some(client.status())
                             } else {
                                 None
@@ -422,9 +434,8 @@ impl Manager {
                                 Err(e) => v.daemon_error = Some(format!("{e:#}")),
                             }
                         }
-                        match cursor {
-                            Ok(c) => v.cursor = c,
-                            Err(e) => v.daemon_error = Some(format!("游标读取失败：{e:#}")),
+                        if let Ok(cursor) = cursor {
+                            v.cursor = cursor;
                         }
                         cx.notify();
                     })
@@ -691,6 +702,11 @@ impl Manager {
             Action::ToggleProperties => self.properties_open = !self.properties_open,
             Action::ToggleFiles => self.files_open = !self.files_open,
             Action::ToggleService => self.service_open = !self.service_open,
+            Action::ToggleSettings => {
+                self.cancel_list_drag(cx);
+                self.settings_open = !self.settings_open;
+                self.settings_focus.focus(window, cx);
+            }
             Action::ToggleNew => {
                 self.new_open = !self.new_open;
                 if self.new_open {
@@ -702,7 +718,9 @@ impl Manager {
                 }
             }
             Action::Cancel => {
-                if self.catalog_open() && !self.definition_steps_open() {
+                if self.settings_open {
+                    self.perform(Action::ToggleSettings, window, cx)?;
+                } else if self.catalog_open() && !self.definition_steps_open() {
                     self.focus_catalog_back(window, cx);
                 }
             }
@@ -950,6 +968,10 @@ impl Manager {
             Action::Bind => self.save_start_at(window, cx)?,
             Action::SetHotkey => self.begin_hotkey_capture(window, cx)?,
             Action::ClearHotkey => self.clear_hotkey(window, cx)?,
+            Action::SetGlobalHotkey(action) => {
+                self.begin_global_hotkey_capture(action, window, cx)?;
+            }
+            Action::ClearGlobalHotkey(action) => self.clear_global_hotkey(action, window, cx)?,
             Action::ToggleHotkey(stem, enabled) => {
                 self.toggle_route_hotkey(&stem, enabled, window, cx)?;
             }

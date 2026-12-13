@@ -1,9 +1,14 @@
 @echo off
-setlocal
-set "GH_EXE=%~dp0target\release\game-helper.exe"
-if not exist "%GH_EXE%" set "GH_EXE=%~dp0target\debug\game-helper.exe"
-if not exist "%GH_EXE%" (
-    echo Native executable not found. Run scripts\cargo.cmd build -p game-helper-desktop --locked
-    exit /b 1
+setlocal DisableDelayedExpansion
+pushd "%~dp0" || exit /b 1
+
+if exist "%~dp0scripts\cargo.cmd" (
+    call "%~dp0scripts\cargo.cmd" build -p game-helper-desktop --release --locked --target-dir target
+) else (
+    cargo build -p game-helper-desktop --release --locked --target-dir target
 )
-start "" "%GH_EXE%" --app-root "%~dp0." %*
+set "GH_BUILD_EXIT=%ERRORLEVEL%"
+popd
+if not "%GH_BUILD_EXIT%"=="0" exit /b %GH_BUILD_EXIT%
+
+start "" "%~dp0target\release\game-helper.exe" --app-root "%~dp0." %*
